@@ -213,6 +213,26 @@ else()
     target_link_libraries(rkisp_demo ${RK_AIQ_LIB} ${IIO_LIBS} ${SMARTIR_LIB} ${LOCAL_DRM_LIB} ${ISPFEC_LIB})
 endif()
 
+# manual_camera: simplified V4L2 capture + HDMI preview
+# manual_camera uses simple memcpy for frame copy, so RGA is disabled for it.
+if (libdrm_FOUND OR LOCAL_DRM_LIB_FOUND)
+    set(MANUAL_CAMERA_DRM_SRCS
+        demo/drmDsp.c
+        demo/rkdrm_display.c
+        demo/drmDsp/bo.c
+        demo/drmDsp/dev.c
+        demo/drmDsp/modeset.c
+    )
+    add_executable(manual_camera demo/manual_camera.c ${MANUAL_CAMERA_DRM_SRCS})
+    # Force ISPDEMO_ENABLE_RGA=0 for manual_camera (uses memcpy instead of RGA)
+    target_compile_options(manual_camera PRIVATE $<$<BOOL:${librga_FOUND}>:-DISPDEMO_ENABLE_RGA=0>)
+    if (libdrm_FOUND)
+        target_link_libraries(manual_camera drm pthread m)
+    else()
+        target_link_libraries(manual_camera ${LOCAL_DRM_LIB} pthread m)
+    endif()
+endif()
+
 if (libdrm_FOUND)
     target_link_libraries(rkisp_demo
         libdrm::libdrm
