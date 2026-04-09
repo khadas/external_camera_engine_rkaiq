@@ -46,6 +46,16 @@ typedef enum {
     AE_CTRL_MODE_MANUAL_SHUTTER,
 } ae_ctrl_mode_t;
 
+typedef enum {
+    AWB_CTRL_MODE_AUTO = 0,
+    AWB_CTRL_MODE_MANUAL_PRESET,
+} awb_ctrl_mode_t;
+
+typedef struct {
+    const char *name;
+    rk_aiq_wb_gain_t gain;
+} awb_preset_t;
+
 static int g_fd = -1;
 static int g_running = 1;
 
@@ -53,6 +63,7 @@ static int g_running = 1;
 static int g_ae_on = 1;
 static int g_awb_on = 1;
 static ae_ctrl_mode_t g_ae_mode = AE_CTRL_MODE_AUTO;
+static awb_ctrl_mode_t g_awb_mode = AWB_CTRL_MODE_AUTO;
 
 /* rkaiq context - non-NULL when 3A server is not running and we own 3A */
 static rk_aiq_sys_ctx_t *g_aiq_ctx = NULL;
@@ -73,6 +84,16 @@ static const float g_shutter_presets[] = {
 };
 
 static int g_shutter_idx = 7; /* default 1/60s */
+
+static const awb_preset_t g_awb_presets[] = {
+    { "Incandescent", {2.10f, 1.00f, 1.00f, 1.55f} },
+    { "Warm Fluor",   {1.75f, 1.00f, 1.00f, 1.75f} },
+    { "Daylight",     {1.45f, 1.00f, 1.00f, 2.05f} },
+    { "Cloudy",       {1.30f, 1.00f, 1.00f, 2.30f} },
+    { "Shade",        {1.18f, 1.00f, 1.00f, 2.55f} },
+};
+
+static int g_awb_preset_idx = 2; /* default Daylight */
 
 struct buffer {
     void  *start;
@@ -328,6 +349,11 @@ static const char *ae_mode_name(void)
     return (g_ae_mode == AE_CTRL_MODE_AUTO) ? "AUTO" : "MANUAL-S";
 }
 
+static const char *awb_mode_name(void)
+{
+    return (g_awb_mode == AWB_CTRL_MODE_AUTO) ? "AUTO" : "MANUAL-P";
+}
+
 static void format_shutter(float sec, char *buf, size_t size)
 {
     if (sec <= 0.0f) {
@@ -348,14 +374,20 @@ static float current_shutter_value(void)
     return g_shutter_presets[g_shutter_idx];
 }
 
+static const awb_preset_t *current_awb_preset(void)
+{
+    return &g_awb_presets[g_awb_preset_idx];
+}
+
 static void print_control_status(void)
 {
     char shutter_str[32];
 
     format_shutter(current_shutter_value(), shutter_str, sizeof(shutter_str));
-    printf("[CTRL] AE=%s AWB=%s shutter=%s\n",
+    printf("[CTRL] AE=%s AWB=%s awb_preset=%s shutter=%s\n",
            ae_mode_name(),
-           g_awb_on ? "AUTO" : "MANUAL",
+           awb_mode_name(),
+           current_awb_preset()->name,
            shutter_str);
 }
 
@@ -563,6 +595,7 @@ static int update_awb_state_from_aiq(void)
     }
 
     g_awb_on = (mode == OP_AUTO) ? 1 : 0;
+    g_awb_mode = g_awb_on ? AWB_CTRL_MODE_AUTO : AWB_CTRL_MODE_MANUAL_PRESET;
     return 0;
 }
 
@@ -580,6 +613,7 @@ static int set_awb_enabled(int on)
             return -1;
         }
         g_awb_on = 1;
+        g_awb_mode = AWB_CTRL_MODE_AUTO;
         return 0;
     } else {
         rk_aiq_wb_gain_t gain;
@@ -603,8 +637,63 @@ static int set_awb_enabled(int on)
             return -1;
         }
         g_awb_on = 0;
+        g_awb_mode = AWB_CTRL_MODE_MANUAL_PRESET;
         return 0;
     }
+}
+
+static int apply_manual_awb_preset(const awb_preset_t *preset)
+{
+    XCamReturn ret;
+    rk_aiq_wb_gain_t gain;
+
+    if (!g_aiq_ctx || !preset)
+        return -1;
+
+    gain = preset->gain;
+
+    ret = rk_aiq_uapi2_setWBMode(g_aiq_ctx, OP_MANUAL);
+    if (ret != XCAM_RETURN_NO_ERROR) {
+        fprintf(stderr, "[AWB] setWBMode(MANUAL) failed: %d\n", ret);
+        return -1;
+    }
+
+    ret = rk_aiq_uapi2_setMWBGain(g_aiq_ctx, &gain);
+    if (ret != XCAM_RETURN_NO_ERROR) {
+        fprintf(stderr, "[AWB] setMWBGain failed: %d\n", ret);
+        return -1;
+    }
+
+    g_awb_on = 0;
+    g_awb_mode = AWB_CTRL_MODE_MANUAL_PRESET;
+    return 0;
+}
+
+static void step_awb_preset(int delta)
+{
+    int new_idx;
+
+    if (!g_aiq_ctx) {
+        printf("[3A] rkaiq not available\n");
+        return;
+    }
+
+    new_idx = g_awb_preset_idx + delta;
+    if (new_idx < 0)
+        new_idx = 0;
+    if (new_idx >= (int)(sizeof(g_awb_presets) / sizeof(g_awb_presets[0])))
+        new_idx = (int)(sizeof(g_awb_presets) / sizeof(g_awb_presets[0])) - 1;
+
+    if (new_idx == g_awb_preset_idx && g_awb_mode == AWB_CTRL_MODE_MANUAL_PRESET) {
+        printf("[AWB] preset already at %s\n", current_awb_preset()->name);
+        return;
+    }
+
+    g_awb_preset_idx = new_idx;
+    if (apply_manual_awb_preset(current_awb_preset()) < 0)
+        return;
+
+    printf("[AWB] manual preset = %s\n", current_awb_preset()->name);
 }
 
 /* Toggle AE on/off via rkaiq uAPI */
@@ -641,10 +730,15 @@ static void toggle_awb(void)
 
     if (update_awb_state_from_aiq() < 0)
         return;
-    if (set_awb_enabled(!g_awb_on) < 0)
-        return;
-
-    printf("[AWB] %s\n", g_awb_on ? "ON" : "OFF");
+    if (g_awb_mode == AWB_CTRL_MODE_AUTO) {
+        if (apply_manual_awb_preset(current_awb_preset()) < 0)
+            return;
+        printf("[AWB] MANUAL preset=%s\n", current_awb_preset()->name);
+    } else {
+        if (set_awb_enabled(1) < 0)
+            return;
+        printf("[AWB] AUTO\n");
+    }
 }
 
 /* Init rkaiq 3A context.
@@ -735,7 +829,9 @@ static void print_controls_help(void)
     printf("  'e'  Toggle AE auto/manual shutter -- currently %s\n", ae_mode_name());
     printf("  '['  Shorter shutter -- current %s\n", shutter_str);
     printf("  ']'  Longer shutter  -- current %s\n", shutter_str);
-    printf("  'w'  Toggle AWB auto/manual -- currently %s\n", g_awb_on ? "AUTO" : "MANUAL");
+    printf("  'w'  Toggle AWB auto/manual preset -- currently %s\n", awb_mode_name());
+    printf("  ','  Cooler AWB preset -- current %s\n", current_awb_preset()->name);
+    printf("  '.'  Warmer AWB preset -- current %s\n", current_awb_preset()->name);
     printf("  'p'  Print current control status\n");
     printf("  'h'  Show this help\n");
     printf("  'q'  Quit\n");
@@ -802,6 +898,12 @@ static void mainloop(const char *dev_name, int width, int height,
                 case 'w': case 'W':
                     toggle_awb();
                     break;
+                case ',':
+                    step_awb_preset(-1);
+                    break;
+                case '.':
+                    step_awb_preset(1);
+                    break;
                 case 'p': case 'P':
                     print_control_status();
                     break;
@@ -855,8 +957,8 @@ static void mainloop(const char *dev_name, int width, int height,
             char shutter_str[32];
 
             format_shutter(current_shutter_value(), shutter_str, sizeof(shutter_str));
-            printf("Frame %u AE=%s AWB=%s shutter=%s\n", frame_num,
-                   ae_mode_name(), g_awb_on ? "AUTO" : "MANUAL", shutter_str);
+            printf("Frame %u AE=%s AWB=%s awb_preset=%s shutter=%s\n", frame_num,
+                   ae_mode_name(), awb_mode_name(), current_awb_preset()->name, shutter_str);
         }
         frame_num++;
     }
@@ -885,7 +987,9 @@ static void usage(const char *prog)
            "  e  Toggle AE auto/manual shutter\n"
            "  [  Shorter shutter\n"
            "  ]  Longer shutter\n"
-           "  w  Toggle AWB auto/manual\n"
+           "  w  Toggle AWB auto/manual preset\n"
+           "  ,  Cooler AWB preset\n"
+           "  .  Warmer AWB preset\n"
            "  p  Print current control status\n"
            "  h  Show controls help\n"
            "  q  Quit\n",
