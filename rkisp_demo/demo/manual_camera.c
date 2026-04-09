@@ -33,6 +33,7 @@
 #include <linux/videodev2.h>
 
 #include "drmDsp.h"
+#include "uAPI2/rk_aiq_user_api2_ae.h"
 #include "uAPI2/rk_aiq_user_api2_imgproc.h"
 #include "uAPI2/rk_aiq_user_api2_sysctl.h"
 
@@ -40,15 +41,38 @@
 
 #define BUFFER_COUNT 3
 
+typedef enum {
+    AE_CTRL_MODE_AUTO = 0,
+    AE_CTRL_MODE_MANUAL_SHUTTER,
+} ae_ctrl_mode_t;
+
 static int g_fd = -1;
 static int g_running = 1;
 
 /* AWB/AE module states */
 static int g_ae_on = 1;
 static int g_awb_on = 1;
+static ae_ctrl_mode_t g_ae_mode = AE_CTRL_MODE_AUTO;
 
 /* rkaiq context - non-NULL when 3A server is not running and we own 3A */
 static rk_aiq_sys_ctx_t *g_aiq_ctx = NULL;
+
+static const float g_shutter_presets[] = {
+    1.0f / 8000.0f,
+    1.0f / 4000.0f,
+    1.0f / 2000.0f,
+    1.0f / 1000.0f,
+    1.0f / 500.0f,
+    1.0f / 250.0f,
+    1.0f / 125.0f,
+    1.0f / 60.0f,
+    1.0f / 30.0f,
+    1.0f / 15.0f,
+    1.0f / 8.0f,
+    1.0f / 4.0f,
+};
+
+static int g_shutter_idx = 7; /* default 1/60s */
 
 struct buffer {
     void  *start;
@@ -299,39 +323,229 @@ static void uninit_device(void)
     g_n_buffers = 0;
 }
 
-static int update_ae_state_from_aiq(void)
+static const char *ae_mode_name(void)
 {
-    opMode_t mode = OP_INVAL;
+    return (g_ae_mode == AE_CTRL_MODE_AUTO) ? "AUTO" : "MANUAL-S";
+}
+
+static void format_shutter(float sec, char *buf, size_t size)
+{
+    if (sec <= 0.0f) {
+        snprintf(buf, size, "N/A");
+        return;
+    }
+
+    if (sec >= 1.0f) {
+        snprintf(buf, size, "%.2fs", sec);
+        return;
+    }
+
+    snprintf(buf, size, "1/%.0f", 1.0f / sec);
+}
+
+static float current_shutter_value(void)
+{
+    return g_shutter_presets[g_shutter_idx];
+}
+
+static void print_control_status(void)
+{
+    char shutter_str[32];
+
+    format_shutter(current_shutter_value(), shutter_str, sizeof(shutter_str));
+    printf("[CTRL] AE=%s AWB=%s shutter=%s\n",
+           ae_mode_name(),
+           g_awb_on ? "AUTO" : "MANUAL",
+           shutter_str);
+}
+
+static int get_ae_exp_attr(
+#if USE_NEWSTRUCT
+    ae_api_expSwAttr_t *exp_attr
+#else
+    Uapi_ExpSwAttrV2_t *exp_attr
+#endif
+)
+{
     XCamReturn ret;
 
     if (!g_aiq_ctx)
         return -1;
 
-    ret = rk_aiq_uapi2_getExpMode(g_aiq_ctx, &mode);
+    memset(exp_attr, 0, sizeof(*exp_attr));
+    ret = rk_aiq_user_api2_ae_getExpSwAttr(g_aiq_ctx, exp_attr);
     if (ret != XCAM_RETURN_NO_ERROR) {
-        fprintf(stderr, "[AE] getExpMode failed: %d\n", ret);
+        fprintf(stderr, "[AE] getExpSwAttr failed: %d\n", ret);
         return -1;
     }
 
-    g_ae_on = (mode == OP_AUTO) ? 1 : 0;
+    return 0;
+}
+
+static int set_ae_exp_attr(
+#if USE_NEWSTRUCT
+    const ae_api_expSwAttr_t *exp_attr
+#else
+    const Uapi_ExpSwAttrV2_t *exp_attr
+#endif
+)
+{
+    XCamReturn ret;
+
+    if (!g_aiq_ctx)
+        return -1;
+
+    ret = rk_aiq_user_api2_ae_setExpSwAttr(g_aiq_ctx, *exp_attr);
+    if (ret != XCAM_RETURN_NO_ERROR) {
+        fprintf(stderr, "[AE] setExpSwAttr failed: %d\n", ret);
+        return -1;
+    }
+
+    return 0;
+}
+
+static int update_ae_state_from_aiq(void)
+{
+#if USE_NEWSTRUCT
+    ae_api_expSwAttr_t exp_attr;
+#else
+    Uapi_ExpSwAttrV2_t exp_attr;
+#endif
+
+    if (get_ae_exp_attr(&exp_attr) < 0)
+        return -1;
+
+#if USE_NEWSTRUCT
+    g_ae_on = exp_attr.commCtrl.sw_aeT_opt_mode == RK_AIQ_OP_MODE_AUTO ? 1 : 0;
+    g_ae_mode = (exp_attr.commCtrl.sw_aeT_opt_mode == RK_AIQ_OP_MODE_MANUAL &&
+                 exp_attr.commCtrl.meCtrl.linMe.sw_aeT_manTime_en)
+                    ? AE_CTRL_MODE_MANUAL_SHUTTER
+                    : AE_CTRL_MODE_AUTO;
+#else
+    g_ae_on = exp_attr.AecOpType == RK_AIQ_OP_MODE_AUTO ? 1 : 0;
+    g_ae_mode = (exp_attr.AecOpType == RK_AIQ_OP_MODE_MANUAL &&
+                 exp_attr.stManual.LinearAE.ManualTimeEn)
+                    ? AE_CTRL_MODE_MANUAL_SHUTTER
+                    : AE_CTRL_MODE_AUTO;
+#endif
+
     return 0;
 }
 
 static int set_ae_enabled(int on)
 {
-    XCamReturn ret;
+#if USE_NEWSTRUCT
+    ae_api_expSwAttr_t exp_attr;
+#else
+    Uapi_ExpSwAttrV2_t exp_attr;
+#endif
 
-    if (!g_aiq_ctx)
+    if (get_ae_exp_attr(&exp_attr) < 0)
         return -1;
 
-    ret = rk_aiq_uapi2_setExpMode(g_aiq_ctx, on ? OP_AUTO : OP_MANUAL);
-    if (ret != XCAM_RETURN_NO_ERROR) {
-        fprintf(stderr, "[AE] setExpMode failed: %d\n", ret);
-        return -1;
+#if USE_NEWSTRUCT
+    exp_attr.commCtrl.sw_aeT_opt_mode = on ? RK_AIQ_OP_MODE_AUTO : RK_AIQ_OP_MODE_MANUAL;
+    if (on) {
+        exp_attr.commCtrl.meCtrl.linMe.sw_aeT_manTime_en = false;
+        exp_attr.commCtrl.meCtrl.linMe.sw_aeT_manGain_en = false;
+        exp_attr.commCtrl.meCtrl.linMe.sw_aeT_manIspDGain_en = false;
+        exp_attr.commCtrl.meCtrl.hdrMe.sw_aeT_manTime_en = false;
+        exp_attr.commCtrl.meCtrl.hdrMe.sw_aeT_manGain_en = false;
+        exp_attr.commCtrl.meCtrl.hdrMe.sw_aeT_manIspDGain_en = false;
     }
+#else
+    exp_attr.AecOpType = on ? RK_AIQ_OP_MODE_AUTO : RK_AIQ_OP_MODE_MANUAL;
+    if (on) {
+        exp_attr.stManual.LinearAE.ManualTimeEn = false;
+        exp_attr.stManual.LinearAE.ManualGainEn = false;
+        exp_attr.stManual.LinearAE.ManualIspDgainEn = false;
+        exp_attr.stManual.HdrAE.ManualTimeEn = false;
+        exp_attr.stManual.HdrAE.ManualGainEn = false;
+        exp_attr.stManual.HdrAE.ManualIspDgainEn = false;
+    }
+#endif
+
+    if (set_ae_exp_attr(&exp_attr) < 0)
+        return -1;
 
     g_ae_on = on ? 1 : 0;
+    g_ae_mode = on ? AE_CTRL_MODE_AUTO : AE_CTRL_MODE_MANUAL_SHUTTER;
     return 0;
+}
+
+static int apply_manual_shutter(float shutter_sec)
+{
+#if USE_NEWSTRUCT
+    ae_api_expSwAttr_t exp_attr;
+#else
+    Uapi_ExpSwAttrV2_t exp_attr;
+#endif
+
+    if (get_ae_exp_attr(&exp_attr) < 0)
+        return -1;
+
+#if USE_NEWSTRUCT
+    exp_attr.commCtrl.sw_aeT_opt_mode = RK_AIQ_OP_MODE_MANUAL;
+    exp_attr.commCtrl.meCtrl.linMe.sw_aeT_manTime_en = true;
+    exp_attr.commCtrl.meCtrl.linMe.sw_aeT_manGain_en = false;
+    exp_attr.commCtrl.meCtrl.linMe.sw_aeT_manIspDGain_en = false;
+    exp_attr.commCtrl.meCtrl.linMe.sw_aeT_manTime_val = shutter_sec;
+    exp_attr.commCtrl.meCtrl.hdrMe.sw_aeT_manTime_en = true;
+    exp_attr.commCtrl.meCtrl.hdrMe.sw_aeT_manGain_en = false;
+    exp_attr.commCtrl.meCtrl.hdrMe.sw_aeT_manIspDGain_en = false;
+    exp_attr.commCtrl.meCtrl.hdrMe.sw_aeT_manTime_val[0] = shutter_sec;
+    exp_attr.commCtrl.meCtrl.hdrMe.sw_aeT_manTime_val[1] = shutter_sec;
+    exp_attr.commCtrl.meCtrl.hdrMe.sw_aeT_manTime_val[2] = shutter_sec;
+#else
+    exp_attr.AecOpType = RK_AIQ_OP_MODE_MANUAL;
+    exp_attr.stManual.LinearAE.ManualTimeEn = true;
+    exp_attr.stManual.LinearAE.ManualGainEn = false;
+    exp_attr.stManual.LinearAE.ManualIspDgainEn = false;
+    exp_attr.stManual.LinearAE.TimeValue = shutter_sec;
+    exp_attr.stManual.HdrAE.ManualTimeEn = true;
+    exp_attr.stManual.HdrAE.ManualGainEn = false;
+    exp_attr.stManual.HdrAE.ManualIspDgainEn = false;
+    exp_attr.stManual.HdrAE.TimeValue[0] = shutter_sec;
+    exp_attr.stManual.HdrAE.TimeValue[1] = shutter_sec;
+    exp_attr.stManual.HdrAE.TimeValue[2] = shutter_sec;
+#endif
+
+    if (set_ae_exp_attr(&exp_attr) < 0)
+        return -1;
+
+    g_ae_on = 0;
+    g_ae_mode = AE_CTRL_MODE_MANUAL_SHUTTER;
+    return 0;
+}
+
+static void step_shutter(int delta)
+{
+    int new_idx;
+    char shutter_str[32];
+
+    if (!g_aiq_ctx) {
+        printf("[3A] rkaiq not available\n");
+        return;
+    }
+
+    new_idx = g_shutter_idx + delta;
+    if (new_idx < 0)
+        new_idx = 0;
+    if (new_idx >= (int)(sizeof(g_shutter_presets) / sizeof(g_shutter_presets[0])))
+        new_idx = (int)(sizeof(g_shutter_presets) / sizeof(g_shutter_presets[0])) - 1;
+
+    if (new_idx == g_shutter_idx && g_ae_mode == AE_CTRL_MODE_MANUAL_SHUTTER) {
+        format_shutter(current_shutter_value(), shutter_str, sizeof(shutter_str));
+        printf("[AE] shutter already at %s\n", shutter_str);
+        return;
+    }
+
+    g_shutter_idx = new_idx;
+    if (apply_manual_shutter(current_shutter_value()) < 0)
+        return;
+
+    format_shutter(current_shutter_value(), shutter_str, sizeof(shutter_str));
+    printf("[AE] manual shutter = %s\n", shutter_str);
 }
 
 static int update_awb_state_from_aiq(void)
@@ -396,6 +610,8 @@ static int set_awb_enabled(int on)
 /* Toggle AE on/off via rkaiq uAPI */
 static void toggle_ae(void)
 {
+    char shutter_str[32];
+
     if (!g_aiq_ctx) {
         printf("[3A] rkaiq not available\n");
         return;
@@ -403,10 +619,16 @@ static void toggle_ae(void)
 
     if (update_ae_state_from_aiq() < 0)
         return;
-    if (set_ae_enabled(!g_ae_on) < 0)
-        return;
-
-    printf("[AE] %s\n", g_ae_on ? "ON" : "OFF");
+    if (g_ae_mode == AE_CTRL_MODE_AUTO) {
+        if (apply_manual_shutter(current_shutter_value()) < 0)
+            return;
+        format_shutter(current_shutter_value(), shutter_str, sizeof(shutter_str));
+        printf("[AE] MANUAL shutter=%s\n", shutter_str);
+    } else {
+        if (set_ae_enabled(1) < 0)
+            return;
+        printf("[AE] AUTO\n");
+    }
 }
 
 /* Toggle AWB on/off via rkaiq uAPI */
@@ -506,9 +728,15 @@ static void deinit_rkaiq(void)
 
 static void print_controls_help(void)
 {
+    char shutter_str[32];
+
+    format_shutter(current_shutter_value(), shutter_str, sizeof(shutter_str));
     printf("\n=== Interactive Controls ===\n");
-    printf("  'e'  Toggle AE (Auto Exposure)  -- currently %s\n", g_ae_on ? "ON" : "OFF");
-    printf("  'w'  Toggle AWB (Auto White Balance) -- currently %s\n", g_awb_on ? "ON" : "OFF");
+    printf("  'e'  Toggle AE auto/manual shutter -- currently %s\n", ae_mode_name());
+    printf("  '['  Shorter shutter -- current %s\n", shutter_str);
+    printf("  ']'  Longer shutter  -- current %s\n", shutter_str);
+    printf("  'w'  Toggle AWB auto/manual -- currently %s\n", g_awb_on ? "AUTO" : "MANUAL");
+    printf("  'p'  Print current control status\n");
     printf("  'h'  Show this help\n");
     printf("  'q'  Quit\n");
     printf("===========================\n");
@@ -531,8 +759,9 @@ static void mainloop(const char *dev_name, int width, int height,
     fcntl(STDIN_FILENO, F_SETFL, fd_flags | O_NONBLOCK);
 
     printf("Entering capture loop (Ctrl+C or 'q' to quit)...\n");
-    printf("Press 'h' for interactive controls (AE/AWB toggle).\n");
+    printf("Press 'h' for interactive controls (AE/AWB/shutter).\n");
     print_controls_help();
+    print_control_status();
 
     while (g_running && (frame_count == -1 || frame_count-- > 0)) {
         fd_set fds;
@@ -564,8 +793,17 @@ static void mainloop(const char *dev_name, int width, int height,
                 case 'e': case 'E':
                     toggle_ae();
                     break;
+                case '[':
+                    step_shutter(-1);
+                    break;
+                case ']':
+                    step_shutter(1);
+                    break;
                 case 'w': case 'W':
                     toggle_awb();
+                    break;
+                case 'p': case 'P':
+                    print_control_status();
                     break;
                 case 'h': case 'H':
                     print_controls_help();
@@ -614,8 +852,11 @@ static void mainloop(const char *dev_name, int width, int height,
 
         static unsigned int frame_num = 0;
         if ((frame_num % 30) == 0) {
-            printf("Frame %u AE=%s AWB=%s\n", frame_num,
-                   g_ae_on ? "ON" : "OFF", g_awb_on ? "ON" : "OFF");
+            char shutter_str[32];
+
+            format_shutter(current_shutter_value(), shutter_str, sizeof(shutter_str));
+            printf("Frame %u AE=%s AWB=%s shutter=%s\n", frame_num,
+                   ae_mode_name(), g_awb_on ? "AUTO" : "MANUAL", shutter_str);
         }
         frame_num++;
     }
@@ -641,8 +882,11 @@ static void usage(const char *prog)
            "  killall rkaiq_3A_server\n"
            "  ./manual_camera -d /dev/videoXX --rkaiq\n"
            "\nInteractive controls (when running):\n"
-           "  e  Toggle AE  (Auto Exposure)\n"
-           "  w  Toggle AWB (Auto White Balance)\n"
+           "  e  Toggle AE auto/manual shutter\n"
+           "  [  Shorter shutter\n"
+           "  ]  Longer shutter\n"
+           "  w  Toggle AWB auto/manual\n"
+           "  p  Print current control status\n"
            "  h  Show controls help\n"
            "  q  Quit\n",
            prog);
