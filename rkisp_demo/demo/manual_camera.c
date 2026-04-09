@@ -90,6 +90,11 @@ static const int g_iso_presets[] = { 100, 200, 400, 800, 1600, 3200 };
 static const float g_iso_gain_presets[] = { 1.0f, 2.0f, 4.0f, 8.0f, 16.0f, 32.0f };
 static int g_iso_idx = 0; /* default ISO100 */
 
+static const float g_ev_presets[] = {
+    -2.0f, -1.5f, -1.0f, -0.5f, 0.0f, 0.5f, 1.0f, 1.5f, 2.0f,
+};
+static int g_ev_idx = 4; /* default EV 0 */
+
 static const awb_preset_t g_awb_presets[] = {
     { "Incandescent", {2.10f, 1.00f, 1.00f, 1.55f} },
     { "Warm Fluor",   {1.75f, 1.00f, 1.00f, 1.75f} },
@@ -398,6 +403,11 @@ static float current_iso_gain_value(void)
     return g_iso_gain_presets[g_iso_idx];
 }
 
+static float current_ev_value(void)
+{
+    return g_ev_presets[g_ev_idx];
+}
+
 static const awb_preset_t *current_awb_preset(void)
 {
     return &g_awb_presets[g_awb_preset_idx];
@@ -408,9 +418,10 @@ static void print_control_status(void)
     char shutter_str[32];
 
     format_shutter(current_shutter_value(), shutter_str, sizeof(shutter_str));
-    printf("[CTRL] AE=%s ISO=%s AWB=%s awb_preset=%s shutter=%s\n",
+    printf("[CTRL] AE=%s ISO=%s EV=%+.1f AWB=%s awb_preset=%s shutter=%s\n",
            ae_mode_name(),
            g_ae_mode == AE_CTRL_MODE_MANUAL_SHUTTER_ISO ? "MANUAL" : "AUTO",
+           current_ev_value(),
            awb_mode_name(),
            current_awb_preset()->name,
            shutter_str);
@@ -459,6 +470,109 @@ static int set_ae_exp_attr(
         fprintf(stderr, "[AE] setExpSwAttr failed: %d\n", ret);
         return -1;
     }
+
+    return 0;
+}
+
+static int get_lin_exp_attr(
+#if USE_NEWSTRUCT
+    ae_api_linExpAttr_t *lin_exp_attr
+#else
+    Uapi_LinExpAttrV2_t *lin_exp_attr
+#endif
+)
+{
+    XCamReturn ret;
+
+    if (!g_aiq_ctx)
+        return -1;
+
+    memset(lin_exp_attr, 0, sizeof(*lin_exp_attr));
+    ret = rk_aiq_user_api2_ae_getLinExpAttr(g_aiq_ctx, lin_exp_attr);
+    if (ret != XCAM_RETURN_NO_ERROR) {
+        fprintf(stderr, "[AE] getLinExpAttr failed: %d\n", ret);
+        return -1;
+    }
+
+    return 0;
+}
+
+static int set_lin_exp_attr(
+#if USE_NEWSTRUCT
+    const ae_api_linExpAttr_t *lin_exp_attr
+#else
+    const Uapi_LinExpAttrV2_t *lin_exp_attr
+#endif
+)
+{
+    XCamReturn ret;
+
+    if (!g_aiq_ctx)
+        return -1;
+
+    ret = rk_aiq_user_api2_ae_setLinExpAttr(g_aiq_ctx, *lin_exp_attr);
+    if (ret != XCAM_RETURN_NO_ERROR) {
+        fprintf(stderr, "[AE] setLinExpAttr failed: %d\n", ret);
+        return -1;
+    }
+
+    return 0;
+}
+
+static int update_ev_state_from_aiq(void)
+{
+#if USE_NEWSTRUCT
+    ae_api_linExpAttr_t lin_exp_attr;
+    float ev_bias;
+#else
+    Uapi_LinExpAttrV2_t lin_exp_attr;
+    float ev_bias;
+#endif
+    size_t i;
+    size_t nearest = 0;
+    float best_diff;
+
+    if (get_lin_exp_attr(&lin_exp_attr) < 0)
+        return -1;
+
+#if USE_NEWSTRUCT
+    ev_bias = lin_exp_attr.sw_aeT_evBias_strg;
+#else
+    ev_bias = lin_exp_attr.Params.Evbias;
+#endif
+
+    best_diff = fabsf(ev_bias - g_ev_presets[0]);
+    for (i = 1; i < sizeof(g_ev_presets) / sizeof(g_ev_presets[0]); ++i) {
+        float diff = fabsf(ev_bias - g_ev_presets[i]);
+        if (diff < best_diff) {
+            best_diff = diff;
+            nearest = i;
+        }
+    }
+
+    g_ev_idx = (int)nearest;
+    return 0;
+}
+
+static int apply_ev_bias(float ev_bias)
+{
+#if USE_NEWSTRUCT
+    ae_api_linExpAttr_t lin_exp_attr;
+#else
+    Uapi_LinExpAttrV2_t lin_exp_attr;
+#endif
+
+    if (get_lin_exp_attr(&lin_exp_attr) < 0)
+        return -1;
+
+#if USE_NEWSTRUCT
+    lin_exp_attr.sw_aeT_evBias_strg = ev_bias;
+#else
+    lin_exp_attr.Params.Evbias = ev_bias;
+#endif
+
+    if (set_lin_exp_attr(&lin_exp_attr) < 0)
+        return -1;
 
     return 0;
 }
@@ -655,6 +769,36 @@ static void step_iso(int delta)
 
     printf("[AE] manual ISO = %d (gain %.1fx)\n",
            current_iso_value(), current_iso_gain_value());
+}
+
+static void step_ev(int delta)
+{
+    int new_idx;
+
+    if (!g_aiq_ctx) {
+        printf("[3A] rkaiq not available\n");
+        return;
+    }
+
+    new_idx = g_ev_idx + delta;
+    if (new_idx < 0)
+        new_idx = 0;
+    if (new_idx >= (int)(sizeof(g_ev_presets) / sizeof(g_ev_presets[0])))
+        new_idx = (int)(sizeof(g_ev_presets) / sizeof(g_ev_presets[0])) - 1;
+
+    if (new_idx == g_ev_idx) {
+        printf("[AE] EV already at %+.1f\n", current_ev_value());
+        return;
+    }
+
+    g_ev_idx = new_idx;
+    if (apply_ev_bias(current_ev_value()) < 0)
+        return;
+
+    if (g_ae_mode == AE_CTRL_MODE_AUTO)
+        printf("[AE] EV = %+.1f\n", current_ev_value());
+    else
+        printf("[AE] EV preset = %+.1f (takes effect when AE AUTO)\n", current_ev_value());
 }
 
 static int update_awb_state_from_aiq(void)
@@ -880,6 +1024,8 @@ static int init_rkaiq(const char *dev_name, int width, int height)
 
     if (update_ae_state_from_aiq() < 0)
         g_ae_on = 1;
+    if (update_ev_state_from_aiq() < 0)
+        g_ev_idx = 4;
     if (update_awb_state_from_aiq() < 0)
         g_awb_on = 1;
 
@@ -908,6 +1054,8 @@ static void print_controls_help(void)
     printf("  ']'  Longer shutter  -- current %s\n", shutter_str);
     printf("  '-'  Lower ISO -- current %d\n", current_iso_value());
     printf("  '='  Higher ISO -- current %d\n", current_iso_value());
+    printf("  'j'  Lower EV -- current %+.1f\n", current_ev_value());
+    printf("  'k'  Higher EV -- current %+.1f\n", current_ev_value());
     printf("  'w'  Toggle AWB auto/manual preset -- currently %s\n", awb_mode_name());
     printf("  ','  Cooler AWB preset -- current %s\n", current_awb_preset()->name);
     printf("  '.'  Warmer AWB preset -- current %s\n", current_awb_preset()->name);
@@ -980,6 +1128,12 @@ static void mainloop(const char *dev_name, int width, int height,
                 case '=': case '+':
                     step_iso(1);
                     break;
+                case 'j': case 'J':
+                    step_ev(-1);
+                    break;
+                case 'k': case 'K':
+                    step_ev(1);
+                    break;
                 case 'w': case 'W':
                     toggle_awb();
                     break;
@@ -1042,8 +1196,8 @@ static void mainloop(const char *dev_name, int width, int height,
             char shutter_str[32];
 
             format_shutter(current_shutter_value(), shutter_str, sizeof(shutter_str));
-            printf("Frame %u AE=%s ISO=%d AWB=%s awb_preset=%s shutter=%s\n", frame_num,
-                   ae_mode_name(), current_iso_value(),
+            printf("Frame %u AE=%s ISO=%d EV=%+.1f AWB=%s awb_preset=%s shutter=%s\n", frame_num,
+                   ae_mode_name(), current_iso_value(), current_ev_value(),
                    awb_mode_name(), current_awb_preset()->name, shutter_str);
         }
         frame_num++;
@@ -1075,6 +1229,8 @@ static void usage(const char *prog)
            "  ]  Longer shutter\n"
            "  -  Lower ISO\n"
            "  =  Higher ISO\n"
+           "  j  Lower EV\n"
+           "  k  Higher EV\n"
            "  w  Toggle AWB auto/manual preset\n"
            "  ,  Cooler AWB preset\n"
            "  .  Warmer AWB preset\n"
