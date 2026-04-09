@@ -81,6 +81,7 @@ static awb_ctrl_mode_t g_awb_mode = AWB_CTRL_MODE_AUTO;
 static int g_ae_lock_on = 0;
 static int g_awb_lock_on = 0;
 static focus_state_t g_focus_state = { OP_AUTO, 0, {0, 0}, 0 };
+static unsigned int g_sharpness_level = 50;
 
 /* rkaiq context - non-NULL when 3A server is not running and we own 3A */
 static rk_aiq_sys_ctx_t *g_aiq_ctx = NULL;
@@ -137,6 +138,7 @@ static int query_ae_info(
 );
 static int query_awb_info(rk_aiq_wb_querry_info_t *wb_info);
 static int update_focus_state_from_aiq(void);
+static int update_sharpness_state_from_aiq(void);
 
 struct buffer {
     void  *start;
@@ -477,16 +479,19 @@ static void print_control_status(void)
     Uapi_ExpQueryInfo_t ae_info;
 #endif
 
+    if (g_aiq_ctx)
+        update_sharpness_state_from_aiq();
     format_shutter(current_shutter_value(), shutter_str, sizeof(shutter_str));
-    printf("[CTRL] AE=%s%s ISO=%s EV=%+.1f AFlicker=%s AWB=%s%s awb_preset=%s AF=%s shutter=%s\n",
+    printf("[CTRL] AE=%s%s ISO=%s EV=%+.1f Sharp=%u AFlicker=%s AWB=%s%s awb_preset=%s AF=%s shutter=%s\n",
            ae_mode_name(),
            g_ae_lock_on ? "(LOCK)" : "",
            g_ae_mode == AE_CTRL_MODE_MANUAL_SHUTTER_ISO ? "MANUAL" : "AUTO",
            current_ev_value(),
+           g_sharpness_level,
            current_anti_flicker_mode()->name,
            awb_mode_name(),
-           g_awb_lock_on ? "(LOCK)" : "",
-           current_awb_preset()->name,
+            g_awb_lock_on ? "(LOCK)" : "",
+            current_awb_preset()->name,
            focus_mode_name(g_focus_state.mode),
            shutter_str);
     if (g_ae_mode == AE_CTRL_MODE_MANUAL_SHUTTER_ISO)
@@ -719,6 +724,72 @@ static int set_anti_flicker_mode(expPwrLineFreq_t freq)
     }
 
     return update_anti_flicker_state_from_aiq();
+}
+
+static int update_sharpness_state_from_aiq(void)
+{
+    XCamReturn ret;
+    unsigned int level = 0;
+
+    if (!g_aiq_ctx)
+        return -1;
+
+    ret = rk_aiq_uapi2_getSharpness(g_aiq_ctx, &level);
+    if (ret != XCAM_RETURN_NO_ERROR) {
+        fprintf(stderr, "[SHARP] getSharpness failed: %d\n", ret);
+        return -1;
+    }
+
+    g_sharpness_level = level;
+    return 0;
+}
+
+static int set_sharpness_level(unsigned int level)
+{
+    XCamReturn ret;
+
+    if (!g_aiq_ctx)
+        return -1;
+    if (level > 100)
+        level = 100;
+
+    ret = rk_aiq_uapi2_setSharpness(g_aiq_ctx, level);
+    if (ret != XCAM_RETURN_NO_ERROR) {
+        fprintf(stderr, "[SHARP] setSharpness failed: %d\n", ret);
+        return -1;
+    }
+
+    g_sharpness_level = level;
+    return 0;
+}
+
+static void step_sharpness(int delta)
+{
+    int new_level;
+
+    if (!g_aiq_ctx) {
+        printf("[3A] rkaiq not available\n");
+        return;
+    }
+
+    if (update_sharpness_state_from_aiq() < 0)
+        return;
+
+    new_level = (int)g_sharpness_level + delta * 5;
+    if (new_level < 0)
+        new_level = 0;
+    if (new_level > 100)
+        new_level = 100;
+
+    if ((unsigned int)new_level == g_sharpness_level) {
+        printf("[SHARP] level already at %u\n", g_sharpness_level);
+        return;
+    }
+
+    if (set_sharpness_level((unsigned int)new_level) < 0)
+        return;
+
+    printf("[SHARP] level=%u\n", g_sharpness_level);
 }
 
 static int update_focus_state_from_aiq(void)
@@ -1475,6 +1546,8 @@ static int init_rkaiq(const char *dev_name, int width, int height)
     if (update_anti_flicker_state_from_aiq() < 0)
         g_anti_flicker_idx = 0;
     update_focus_state_from_aiq();
+    if (update_sharpness_state_from_aiq() < 0)
+        g_sharpness_level = 50;
     if (update_awb_state_from_aiq() < 0)
         g_awb_on = 1;
     g_ae_lock_on = 0;
@@ -1508,6 +1581,8 @@ static void print_controls_help(void)
     printf("  'j'  Lower EV -- current %+.1f\n", current_ev_value());
     printf("  'k'  Higher EV -- current %+.1f\n", current_ev_value());
     printf("  'f'  Cycle anti-flicker -- current %s\n", current_anti_flicker_mode()->name);
+    printf("  'r'  Lower sharpness -- current %u\n", g_sharpness_level);
+    printf("  'y'  Higher sharpness -- current %u\n", g_sharpness_level);
     printf("  'l'  Toggle AE lock -- currently %s\n", g_ae_lock_on ? "LOCK" : "UNLOCK");
     printf("  'w'  Toggle AWB auto/manual preset -- currently %s\n", awb_mode_name());
     printf("  ','  Cooler AWB preset -- current %s\n", current_awb_preset()->name);
@@ -1594,6 +1669,12 @@ static void mainloop(const char *dev_name, int width, int height,
                     break;
                 case 'f': case 'F':
                     cycle_anti_flicker();
+                    break;
+                case 'r': case 'R':
+                    step_sharpness(-1);
+                    break;
+                case 'y': case 'Y':
+                    step_sharpness(1);
                     break;
                 case 'l': case 'L':
                     toggle_ae_lock();
@@ -1701,6 +1782,8 @@ static void usage(const char *prog)
            "  j  Lower EV\n"
            "  k  Higher EV\n"
            "  f  Cycle anti-flicker (Off/50Hz/60Hz)\n"
+           "  r  Lower sharpness\n"
+           "  y  Higher sharpness\n"
            "  l  Toggle AE lock\n"
            "  w  Toggle AWB auto/manual preset\n"
            "  ,  Cooler AWB preset\n"
