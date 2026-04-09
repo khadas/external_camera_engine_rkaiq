@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -30,6 +31,8 @@
 #include <sys/ioctl.h>
 #include <sys/select.h>
 #include <signal.h>
+#include <time.h>
+#include <termios.h>
 #include <linux/videodev2.h>
 
 #include "drmDsp.h"
@@ -72,6 +75,8 @@ typedef struct {
 
 static int g_fd = -1;
 static int g_running = 1;
+static int g_snapshot_requested = 0;
+static unsigned int g_snapshot_seq = 0;
 
 /* AWB/AE module states */
 static int g_ae_on = 1;
@@ -168,6 +173,182 @@ static void signal_handler(int signo)
 {
     (void)signo;
     g_running = 0;
+}
+
+static inline uint8_t clip_u8(int value)
+{
+    if (value < 0)
+        return 0;
+    if (value > 255)
+        return 255;
+    return (uint8_t)value;
+}
+
+static void nv12_to_rgb_pixel(const uint8_t *y_plane, const uint8_t *uv_plane,
+                              int width, int x, int y,
+                              uint8_t *r, uint8_t *g, uint8_t *b)
+{
+    int yy = y_plane[y * width + x];
+    int uv_index = (y / 2) * width + (x & ~1);
+    int u = uv_plane[uv_index] - 128;
+    int v = uv_plane[uv_index + 1] - 128;
+    int c = yy - 16;
+    int d = u;
+    int e = v;
+    int rr, gg, bb;
+
+    if (c < 0)
+        c = 0;
+
+    rr = (298 * c + 409 * e + 128) >> 8;
+    gg = (298 * c - 100 * d - 208 * e + 128) >> 8;
+    bb = (298 * c + 516 * d + 128) >> 8;
+
+    *r = clip_u8(rr);
+    *g = clip_u8(gg);
+    *b = clip_u8(bb);
+}
+
+static void yuyv_to_rgb_pixel(const uint8_t *src, int width, int x, int y,
+                              uint8_t *r, uint8_t *g, uint8_t *b)
+{
+    int row_stride = width * 2;
+    int pair_offset = y * row_stride + (x & ~1) * 2;
+    int yy = src[pair_offset + ((x & 1) ? 2 : 0)];
+    int u = src[pair_offset + 1] - 128;
+    int v = src[pair_offset + 3] - 128;
+    int c = yy - 16;
+    int d = u;
+    int e = v;
+    int rr, gg, bb;
+
+    if (c < 0)
+        c = 0;
+
+    rr = (298 * c + 409 * e + 128) >> 8;
+    gg = (298 * c - 100 * d - 208 * e + 128) >> 8;
+    bb = (298 * c + 516 * d + 128) >> 8;
+
+    *r = clip_u8(rr);
+    *g = clip_u8(gg);
+    *b = clip_u8(bb);
+}
+
+static int build_snapshot_path(char *path, size_t path_size, const char *ext)
+{
+    struct timespec ts;
+    struct tm tm_now;
+
+    if (clock_gettime(CLOCK_REALTIME, &ts) < 0)
+        return -1;
+    if (!localtime_r(&ts.tv_sec, &tm_now))
+        return -1;
+
+    return snprintf(path, path_size,
+                    "/tmp/manual_camera_%04d%02d%02d_%02d%02d%02d_%03lu_%u.%s",
+                    tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
+                    tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec,
+                    ts.tv_nsec / 1000000UL, g_snapshot_seq++, ext);
+}
+
+static int save_ppm_snapshot(const uint8_t *src, size_t bytesused,
+                             int width, int height, int pixelformat,
+                             const char *path)
+{
+    FILE *fp;
+    uint8_t *rgb_row;
+
+    if (pixelformat == V4L2_PIX_FMT_NV12) {
+        size_t expected = (size_t)width * height * 3 / 2;
+        if (bytesused < expected) {
+            fprintf(stderr, "snapshot failed: NV12 frame too small (%zu < %zu)\n",
+                    bytesused, expected);
+            return -1;
+        }
+    } else if (pixelformat == V4L2_PIX_FMT_YUYV) {
+        size_t expected = (size_t)width * height * 2;
+        if (bytesused < expected) {
+            fprintf(stderr, "snapshot failed: YUYV frame too small (%zu < %zu)\n",
+                    bytesused, expected);
+            return -1;
+        }
+    } else {
+        fprintf(stderr, "snapshot failed: unsupported pixel format %.4s\n",
+                (char *)&pixelformat);
+        return -1;
+    }
+
+    fp = fopen(path, "wb");
+    if (!fp) {
+        fprintf(stderr, "snapshot failed: cannot open %s: %s\n",
+                path, strerror(errno));
+        return -1;
+    }
+
+    if (fprintf(fp, "P6\n%d %d\n255\n", width, height) < 0) {
+        fprintf(stderr, "snapshot failed: cannot write header to %s\n", path);
+        fclose(fp);
+        return -1;
+    }
+
+    rgb_row = malloc((size_t)width * 3);
+    if (!rgb_row) {
+        fprintf(stderr, "snapshot failed: out of memory\n");
+        fclose(fp);
+        return -1;
+    }
+
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            uint8_t r, g, b;
+
+            if (pixelformat == V4L2_PIX_FMT_NV12) {
+                const uint8_t *y_plane = src;
+                const uint8_t *uv_plane = src + (size_t)width * height;
+                nv12_to_rgb_pixel(y_plane, uv_plane, width, x, y, &r, &g, &b);
+            } else {
+                yuyv_to_rgb_pixel(src, width, x, y, &r, &g, &b);
+            }
+
+            rgb_row[x * 3 + 0] = r;
+            rgb_row[x * 3 + 1] = g;
+            rgb_row[x * 3 + 2] = b;
+        }
+
+        if (fwrite(rgb_row, (size_t)width * 3, 1, fp) != 1) {
+            fprintf(stderr, "snapshot failed: write error on %s\n", path);
+            free(rgb_row);
+            fclose(fp);
+            return -1;
+        }
+    }
+
+    free(rgb_row);
+    if (fclose(fp) != 0) {
+        fprintf(stderr, "snapshot failed: close error on %s\n", path);
+        return -1;
+    }
+
+    return 0;
+}
+
+static int save_snapshot_frame(const void *frame, size_t bytesused,
+                               int width, int height, int pixelformat)
+{
+    char path[256];
+
+    if (build_snapshot_path(path, sizeof(path), "ppm") < 0 ||
+        strlen(path) >= sizeof(path)) {
+        fprintf(stderr, "snapshot failed: cannot build output path\n");
+        return -1;
+    }
+
+    if (save_ppm_snapshot((const uint8_t *)frame, bytesused,
+                          width, height, pixelformat, path) < 0)
+        return -1;
+
+    printf("Snapshot saved: %s\n", path);
+    return 0;
 }
 
 static int open_device(const char *dev_name)
@@ -1592,6 +1773,7 @@ static void print_controls_help(void)
     printf("  'n'  Focus nearer -- current %d\n", g_focus_state.pos);
     printf("  'm'  Focus farther -- current %d\n", g_focus_state.pos);
     printf("  't'  Trigger one-shot AF\n");
+    printf("  's'  Save current frame to /tmp as PPM image\n");
     printf("  'p'  Print current control status\n");
     printf("  'h'  Show this help\n");
     printf("  'q'  Quit\n");
@@ -1606,13 +1788,23 @@ static void mainloop(const char *dev_name, int width, int height,
     struct v4l2_plane  planes[1];
     int disp_width  = (width  > 1920) ? 1920 : width;
     int disp_height = (height > 1080) ? 1080 : height;
+    struct termios old_termios;
+    struct termios raw_termios;
+    int termios_ok = 0;
 
-    (void)pixelformat;
     (void)dev_name;
 
     /* Make stdin non-blocking for interactive key input */
     int fd_flags = fcntl(STDIN_FILENO, F_GETFL, 0);
     fcntl(STDIN_FILENO, F_SETFL, fd_flags | O_NONBLOCK);
+    if (tcgetattr(STDIN_FILENO, &old_termios) == 0) {
+        raw_termios = old_termios;
+        raw_termios.c_lflag &= ~(ICANON | ECHO);
+        raw_termios.c_cc[VMIN] = 0;
+        raw_termios.c_cc[VTIME] = 0;
+        if (tcsetattr(STDIN_FILENO, TCSANOW, &raw_termios) == 0)
+            termios_ok = 1;
+    }
 
     printf("Entering capture loop (Ctrl+C or 'q' to quit)...\n");
     printf("Press 'h' for interactive controls (AE/AWB/shutter).\n");
@@ -1703,6 +1895,10 @@ static void mainloop(const char *dev_name, int width, int height,
                 case 't': case 'T':
                     oneshot_focus();
                     break;
+                case 's': case 'S':
+                    g_snapshot_requested = 1;
+                    printf("Snapshot requested.\n");
+                    break;
                 case 'p': case 'P':
                     print_control_status();
                     break;
@@ -1740,6 +1936,15 @@ static void mainloop(const char *dev_name, int width, int height,
         }
 
         unsigned int idx = buf.index;
+        size_t bytesused = (buf_type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) ?
+                           buf.m.planes[0].bytesused : buf.bytesused;
+
+        if (g_snapshot_requested) {
+            save_snapshot_frame(g_buffers[idx].start, bytesused,
+                                width, height, pixelformat);
+            g_snapshot_requested = 0;
+        }
+
         /* Display frame via DRM */
         drmDspFrame(width, height, disp_width, disp_height,
                     g_buffers[idx].export_fd,
@@ -1754,6 +1959,8 @@ static void mainloop(const char *dev_name, int width, int height,
     }
 
     /* Restore stdin flags */
+    if (termios_ok)
+        tcsetattr(STDIN_FILENO, TCSANOW, &old_termios);
     fcntl(STDIN_FILENO, F_SETFL, fd_flags);
     printf("Capture loop ended.\n");
 }
@@ -1793,6 +2000,7 @@ static void usage(const char *prog)
            "  n  Focus nearer\n"
            "  m  Focus farther\n"
            "  t  Trigger one-shot AF\n"
+           "  s  Save current frame to /tmp as PPM image\n"
            "  p  Print current control status\n"
            "  h  Show controls help\n"
            "  q  Quit\n",
