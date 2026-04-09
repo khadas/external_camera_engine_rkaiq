@@ -1,7 +1,19 @@
 /*
  * manual_camera.c
- * Simplified V4L2 camera capture + HDMI preview
+ * Simplified V4L2 camera capture + HDMI preview + AWB/AE toggle
  * Based on rkisp_demo.c
+ *
+ * AWB/AE control: kill rkaiq_3A_server first, then run this program.
+ *   killall rkaiq_3A_server
+ *   ./manual_camera -d /dev/videoXX --rkaiq
+ *
+ * Order (same as rkisp_demo.c -r):
+ *   1. open_device  (first!)
+ *   2. preInit_scene
+ *   3. rkaiq init/prepare/start
+ *   4. start_capturing
+ * This order is critical: ISP fires STREAM_START event only after VIDIOC_STREAMON,
+ * and rkaiq_3A_server must release the /dev/video* node first.
  */
 
 #define _GNU_SOURCE
@@ -21,9 +33,8 @@
 #include <linux/videodev2.h>
 
 #include "drmDsp.h"
-#include "display.h"
-#include "rga.h"
-
+#include "uAPI2/rk_aiq_user_api2_imgproc.h"
+#include "uAPI2/rk_aiq_user_api2_sysctl.h"
 
 #define CLEAR(x) memset(&(x), 0, sizeof(x))
 
@@ -31,6 +42,13 @@
 
 static int g_fd = -1;
 static int g_running = 1;
+
+/* AWB/AE module states */
+static int g_ae_on = 1;
+static int g_awb_on = 1;
+
+/* rkaiq context - non-NULL when 3A server is not running and we own 3A */
+static rk_aiq_sys_ctx_t *g_aiq_ctx = NULL;
 
 struct buffer {
     void  *start;
@@ -75,18 +93,21 @@ static int open_device(const char *dev_name)
     if (xioctl(g_fd, VIDIOC_QUERYCAP, &cap) < 0) {
         fprintf(stderr, "VIDIOC_QUERYCAP failed\n");
         close(g_fd);
+        g_fd = -1;
         return -1;
     }
 
     if (!(cap.capabilities & (V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_VIDEO_CAPTURE_MPLANE))) {
         fprintf(stderr, "%s is not a video capture device\n", dev_name);
         close(g_fd);
+        g_fd = -1;
         return -1;
     }
 
     if (!(cap.capabilities & V4L2_CAP_STREAMING)) {
         fprintf(stderr, "%s does not support streaming I/O\n", dev_name);
         close(g_fd);
+        g_fd = -1;
         return -1;
     }
 
@@ -278,6 +299,221 @@ static void uninit_device(void)
     g_n_buffers = 0;
 }
 
+static int update_ae_state_from_aiq(void)
+{
+    opMode_t mode = OP_INVAL;
+    XCamReturn ret;
+
+    if (!g_aiq_ctx)
+        return -1;
+
+    ret = rk_aiq_uapi2_getExpMode(g_aiq_ctx, &mode);
+    if (ret != XCAM_RETURN_NO_ERROR) {
+        fprintf(stderr, "[AE] getExpMode failed: %d\n", ret);
+        return -1;
+    }
+
+    g_ae_on = (mode == OP_AUTO) ? 1 : 0;
+    return 0;
+}
+
+static int set_ae_enabled(int on)
+{
+    XCamReturn ret;
+
+    if (!g_aiq_ctx)
+        return -1;
+
+    ret = rk_aiq_uapi2_setExpMode(g_aiq_ctx, on ? OP_AUTO : OP_MANUAL);
+    if (ret != XCAM_RETURN_NO_ERROR) {
+        fprintf(stderr, "[AE] setExpMode failed: %d\n", ret);
+        return -1;
+    }
+
+    g_ae_on = on ? 1 : 0;
+    return 0;
+}
+
+static int update_awb_state_from_aiq(void)
+{
+    opMode_t mode = OP_INVAL;
+    XCamReturn ret;
+
+    if (!g_aiq_ctx)
+        return -1;
+
+    ret = rk_aiq_uapi2_getWBMode(g_aiq_ctx, &mode);
+    if (ret != XCAM_RETURN_NO_ERROR) {
+        fprintf(stderr, "[AWB] getWBMode failed: %d\n", ret);
+        return -1;
+    }
+
+    g_awb_on = (mode == OP_AUTO) ? 1 : 0;
+    return 0;
+}
+
+static int set_awb_enabled(int on)
+{
+    XCamReturn ret;
+
+    if (!g_aiq_ctx)
+        return -1;
+
+    if (on) {
+        ret = rk_aiq_uapi2_setWBMode(g_aiq_ctx, OP_AUTO);
+        if (ret != XCAM_RETURN_NO_ERROR) {
+            fprintf(stderr, "[AWB] setWBMode(AUTO) failed: %d\n", ret);
+            return -1;
+        }
+        g_awb_on = 1;
+        return 0;
+    } else {
+        rk_aiq_wb_gain_t gain;
+
+        memset(&gain, 0, sizeof(gain));
+        ret = rk_aiq_uapi2_getWBGain(g_aiq_ctx, &gain);
+        if (ret != XCAM_RETURN_NO_ERROR) {
+            fprintf(stderr, "[AWB] getWBGain failed: %d\n", ret);
+            return -1;
+        }
+
+        ret = rk_aiq_uapi2_setWBMode(g_aiq_ctx, OP_MANUAL);
+        if (ret != XCAM_RETURN_NO_ERROR) {
+            fprintf(stderr, "[AWB] setWBMode(MANUAL) failed: %d\n", ret);
+            return -1;
+        }
+
+        ret = rk_aiq_uapi2_setMWBGain(g_aiq_ctx, &gain);
+        if (ret != XCAM_RETURN_NO_ERROR) {
+            fprintf(stderr, "[AWB] setMWBGain failed: %d\n", ret);
+            return -1;
+        }
+        g_awb_on = 0;
+        return 0;
+    }
+}
+
+/* Toggle AE on/off via rkaiq uAPI */
+static void toggle_ae(void)
+{
+    if (!g_aiq_ctx) {
+        printf("[3A] rkaiq not available\n");
+        return;
+    }
+
+    if (update_ae_state_from_aiq() < 0)
+        return;
+    if (set_ae_enabled(!g_ae_on) < 0)
+        return;
+
+    printf("[AE] %s\n", g_ae_on ? "ON" : "OFF");
+}
+
+/* Toggle AWB on/off via rkaiq uAPI */
+static void toggle_awb(void)
+{
+    if (!g_aiq_ctx) {
+        printf("[3A] rkaiq not available\n");
+        return;
+    }
+
+    if (update_awb_state_from_aiq() < 0)
+        return;
+    if (set_awb_enabled(!g_awb_on) < 0)
+        return;
+
+    printf("[AWB] %s\n", g_awb_on ? "ON" : "OFF");
+}
+
+/* Init rkaiq 3A context.
+ * Order MUST match rkisp_demo.c:
+ *   1. open_device   (done before this call)
+ *   2. preInit_scene
+ *   3. init
+ *   4. prepare
+ *   5. start
+ *
+ * WARNING: rkaiq_3A_server must be killed before running this program.
+ *   killall rkaiq_3A_server
+ */
+static int init_rkaiq(const char *dev_name, int width, int height)
+{
+    char sns_entity_name[64];
+    rk_aiq_working_mode_t work_mode = RK_AIQ_WORKING_MODE_NORMAL;
+    XCamReturn ret;
+
+    strcpy(sns_entity_name, rk_aiq_uapi2_sysctl_getBindedSnsEntNmByVd(dev_name));
+    if (!sns_entity_name[0]) {
+        fprintf(stderr, "[3A] failed to get sensor entity name for %s\n", dev_name);
+        return -1;
+    }
+    printf("[3A] sensor entity: %s\n", sns_entity_name);
+
+    /* Step 1: preInit_scene (same as rkisp_demo.c -r) */
+    ret = rk_aiq_uapi2_sysctl_preInit(sns_entity_name, work_mode, NULL);
+    if (ret != XCAM_RETURN_NO_ERROR && ret != -1) {
+        fprintf(stderr, "[3A] preInit failed: %d\n", ret);
+        return -1;
+    }
+
+    /* Step 2: init - open the ISP pipeline for this sensor */
+    g_aiq_ctx = rk_aiq_uapi2_sysctl_init(sns_entity_name, "/etc/iqfiles", NULL, NULL);
+    if (!g_aiq_ctx) {
+        fprintf(stderr, "[3A] failed to init rkaiq context\n");
+        fprintf(stderr, "[3A] Is rkaiq_3A_server still running? run: killall rkaiq_3A_server\n");
+        return -1;
+    }
+
+    /* Step 3: prepare - configure ISP for the given resolution */
+    ret = rk_aiq_uapi2_sysctl_prepare(g_aiq_ctx, width, height, work_mode);
+    if (ret != XCAM_RETURN_NO_ERROR) {
+        fprintf(stderr, "[3A] rk_aiq_uapi2_sysctl_prepare failed: %d\n", ret);
+        rk_aiq_uapi2_sysctl_deinit(g_aiq_ctx);
+        g_aiq_ctx = NULL;
+        return -1;
+    }
+
+    /* Step 4: start - begin 3A algorithm processing.
+     * This fires the STREAM_START event. If rkaiq_3A_server is still running,
+     * it will race to handle this event, causing one side to hang.
+     * Solution: kill rkaiq_3A_server before running. */
+    ret = rk_aiq_uapi2_sysctl_start(g_aiq_ctx);
+    if (ret != XCAM_RETURN_NO_ERROR) {
+        fprintf(stderr, "[3A] rk_aiq_uapi2_sysctl_start failed: %d\n", ret);
+        rk_aiq_uapi2_sysctl_deinit(g_aiq_ctx);
+        g_aiq_ctx = NULL;
+        return -1;
+    }
+
+    if (update_ae_state_from_aiq() < 0)
+        g_ae_on = 1;
+    if (update_awb_state_from_aiq() < 0)
+        g_awb_on = 1;
+
+    printf("[3A] initialized: AE=%s, AWB=%s\n",
+           g_ae_on ? "ON" : "OFF", g_awb_on ? "ON" : "OFF");
+    return 0;
+}
+
+static void deinit_rkaiq(void)
+{
+    if (g_aiq_ctx) {
+        rk_aiq_uapi2_sysctl_stop(g_aiq_ctx, false);
+        rk_aiq_uapi2_sysctl_deinit(g_aiq_ctx);
+        g_aiq_ctx = NULL;
+    }
+}
+
+static void print_controls_help(void)
+{
+    printf("\n=== Interactive Controls ===\n");
+    printf("  'e'  Toggle AE (Auto Exposure)  -- currently %s\n", g_ae_on ? "ON" : "OFF");
+    printf("  'w'  Toggle AWB (Auto White Balance) -- currently %s\n", g_awb_on ? "ON" : "OFF");
+    printf("  'h'  Show this help\n");
+    printf("  'q'  Quit\n");
+    printf("===========================\n");
+}
+
 static void mainloop(const char *dev_name, int width, int height,
                     int pixelformat, int frame_count,
                     enum v4l2_buf_type buf_type)
@@ -290,7 +526,13 @@ static void mainloop(const char *dev_name, int width, int height,
     (void)pixelformat;
     (void)dev_name;
 
-    printf("Entering capture loop (Ctrl+C to quit)...\n");
+    /* Make stdin non-blocking for interactive key input */
+    int fd_flags = fcntl(STDIN_FILENO, F_GETFL, 0);
+    fcntl(STDIN_FILENO, F_SETFL, fd_flags | O_NONBLOCK);
+
+    printf("Entering capture loop (Ctrl+C or 'q' to quit)...\n");
+    printf("Press 'h' for interactive controls (AE/AWB toggle).\n");
+    print_controls_help();
 
     while (g_running && (frame_count == -1 || frame_count-- > 0)) {
         fd_set fds;
@@ -298,20 +540,49 @@ static void mainloop(const char *dev_name, int width, int height,
 
         FD_ZERO(&fds);
         FD_SET(g_fd, &fds);
+        FD_SET(STDIN_FILENO, &fds);
+        int maxfd = (g_fd > STDIN_FILENO) ? g_fd : STDIN_FILENO;
 
-        tv.tv_sec  = 2;
+        tv.tv_sec  = 1;
         tv.tv_usec = 0;
 
-        int r = select(g_fd + 1, &fds, NULL, NULL, &tv);
+        int r = select(maxfd + 1, &fds, NULL, NULL, &tv);
         if (r < 0) {
             if (errno == EINTR) continue;
             fprintf(stderr, "select error: %s\n", strerror(errno));
             break;
         }
-        if (r == 0) {
-            fprintf(stderr, "select timeout\n");
-            continue;
+        if (r == 0)
+            continue;  /* timeout, no fd ready */
+
+        /* Handle keyboard input */
+        if (FD_ISSET(STDIN_FILENO, &fds)) {
+            char ch;
+            int n = read(STDIN_FILENO, &ch, 1);
+            if (n == 1) {
+                switch (ch) {
+                case 'e': case 'E':
+                    toggle_ae();
+                    break;
+                case 'w': case 'W':
+                    toggle_awb();
+                    break;
+                case 'h': case 'H':
+                    print_controls_help();
+                    break;
+                case 'q': case 'Q':
+                    printf("Quit requested.\n");
+                    g_running = 0;
+                    break;
+                default:
+                    break;
+                }
+            }
         }
+
+        /* Handle camera frame */
+        if (!FD_ISSET(g_fd, &fds))
+            continue;
 
         CLEAR(buf);
         CLEAR(planes);
@@ -330,9 +601,6 @@ static void mainloop(const char *dev_name, int width, int height,
         }
 
         unsigned int idx = buf.index;
-        int bytesused = (buf_type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
-                        ? buf.m.planes[0].bytesused : buf.bytesused;
-
         /* Display frame via DRM */
         drmDspFrame(width, height, disp_width, disp_height,
                     g_buffers[idx].export_fd,
@@ -346,11 +614,14 @@ static void mainloop(const char *dev_name, int width, int height,
 
         static unsigned int frame_num = 0;
         if ((frame_num % 30) == 0) {
-            printf("Frame %u (bytesused=%d)\n", frame_num, bytesused);
+            printf("Frame %u AE=%s AWB=%s\n", frame_num,
+                   g_ae_on ? "ON" : "OFF", g_awb_on ? "ON" : "OFF");
         }
         frame_num++;
     }
 
+    /* Restore stdin flags */
+    fcntl(STDIN_FILENO, F_SETFL, fd_flags);
     printf("Capture loop ended.\n");
 }
 
@@ -363,21 +634,29 @@ static void usage(const char *prog)
            "  -h, --height   HEIGHT         Frame height (default: 1080)\n"
            "  -f, --format   FMT            Pixel format, e.g. NV12 (default: NV12)\n"
            "  -c, --count    COUNT           Number of frames (-1 = infinite, default: -1)\n"
-           "  --hdmi                         Display to HDMI (default)\n"
-           "  --dsi                          Display to DSI\n"
-           "  --help                         Show this help\n",
+           "  --rkaiq                        Enable AWB/AE control via rkaiq\n"
+           "                                 REQUIRES: killall rkaiq_3A_server first!\n"
+           "  --help                         Show this help\n"
+           "\nIMPORTANT: When using --rkaiq, you MUST kill the 3A daemon first:\n"
+           "  killall rkaiq_3A_server\n"
+           "  ./manual_camera -d /dev/videoXX --rkaiq\n"
+           "\nInteractive controls (when running):\n"
+           "  e  Toggle AE  (Auto Exposure)\n"
+           "  w  Toggle AWB (Auto White Balance)\n"
+           "  h  Show controls help\n"
+           "  q  Quit\n",
            prog);
 }
 
 int main(int argc, char **argv)
 {
-    const char *dev_name   = "/dev/video0";
-    int          width     = 1920;
-    int          height    = 1080;
+    const char *dev_name    = "/dev/video0";
+    int          width      = 1920;
+    int          height     = 1080;
     int          pixelformat = V4L2_PIX_FMT_NV12;
     int          frame_count = -1;
-    int          display_to_hdmi = 1;
     int          crtc_num   = 0;
+    int          enable_rkaiq = 0;
     enum v4l2_buf_type buf_type;
 
     /* Parse simple arguments */
@@ -395,29 +674,39 @@ int main(int argc, char **argv)
             }
         } else if (strcmp(argv[i], "-c") == 0 || strcmp(argv[i], "--count") == 0) {
             if (++i < argc) frame_count = atoi(argv[i]);
-        } else if (strcmp(argv[i], "--hdmi") == 0) {
-            display_to_hdmi = 1;
-            crtc_num = 0;
-        } else if (strcmp(argv[i], "--dsi") == 0) {
-            display_to_hdmi = 0;
-            crtc_num = 1;
+        } else if (strcmp(argv[i], "--rkaiq") == 0) {
+            enable_rkaiq = 1;
         } else if (strcmp(argv[i], "--help") == 0) {
             usage(argv[0]);
             return 0;
         }
     }
 
-    printf("manual_camera: device=%s %dx%d fmt=%.4s count=%d display=%s\n",
+    printf("manual_camera: device=%s %dx%d fmt=%.4s count=%d rkaiq=%s\n",
            dev_name, width, height, (char *)&pixelformat,
-           frame_count, display_to_hdmi ? "HDMI" : "DSI");
+           frame_count, enable_rkaiq ? "enabled" : "disabled");
 
     /* Install signal handlers */
     signal(SIGINT,  signal_handler);
     signal(SIGTERM, signal_handler);
 
-    /* Open V4L2 device */
+    /* Init rkaiq 3A FIRST if requested.
+     * Order: rkaiq init -> open_device -> init_format -> init_mmap -> start_capturing
+     * This order matches rkisp_demo.c exactly (-r flag path).
+     * IMPORTANT: killall rkaiq_3A_server before running with --rkaiq. */
+    if (enable_rkaiq) {
+        if (init_rkaiq(dev_name, width, height) < 0) {
+            fprintf(stderr, "[3A] rkaiq init failed, continuing without 3A control\n");
+            enable_rkaiq = 0;
+        }
+    } else {
+        printf("[3A] rkaiq disabled (use --rkaiq to enable AWB/AE control)\n");
+        printf("[3A] NOTE: when using --rkaiq, first run: killall rkaiq_3A_server\n");
+    }
+
+    /* Open V4L2 device (after rkaiq init, matching rkisp_demo.c order) */
     if (open_device(dev_name) < 0)
-        return EXIT_FAILURE;
+        goto cleanup;
 
     /* Set format */
     buf_type = init_format(width, height, pixelformat);
@@ -433,7 +722,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "DRM init failed, continuing without display\n");
     }
 
-    /* Start streaming */
+    /* Start streaming - this fires STREAM_START V4L2 event,
+     * which the rkaiq engine (started in init_rkaiq) is listening for */
     if (start_capturing(buf_type) < 0)
         goto cleanup;
 
@@ -448,11 +738,8 @@ int main(int argc, char **argv)
     deInitDrmDsp();
     close_device();
 
+cleanup:
+    deinit_rkaiq();
     printf("Done.\n");
     return EXIT_SUCCESS;
-
-cleanup:
-    uninit_device();
-    close_device();
-    return EXIT_FAILURE;
 }
