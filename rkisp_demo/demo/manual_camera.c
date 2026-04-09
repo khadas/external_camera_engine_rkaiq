@@ -44,6 +44,7 @@
 typedef enum {
     AE_CTRL_MODE_AUTO = 0,
     AE_CTRL_MODE_MANUAL_SHUTTER,
+    AE_CTRL_MODE_MANUAL_SHUTTER_ISO,
 } ae_ctrl_mode_t;
 
 typedef enum {
@@ -84,6 +85,10 @@ static const float g_shutter_presets[] = {
 };
 
 static int g_shutter_idx = 7; /* default 1/60s */
+
+static const int g_iso_presets[] = { 100, 200, 400, 800, 1600, 3200 };
+static const float g_iso_gain_presets[] = { 1.0f, 2.0f, 4.0f, 8.0f, 16.0f, 32.0f };
+static int g_iso_idx = 0; /* default ISO100 */
 
 static const awb_preset_t g_awb_presets[] = {
     { "Incandescent", {2.10f, 1.00f, 1.00f, 1.55f} },
@@ -346,7 +351,16 @@ static void uninit_device(void)
 
 static const char *ae_mode_name(void)
 {
-    return (g_ae_mode == AE_CTRL_MODE_AUTO) ? "AUTO" : "MANUAL-S";
+    switch (g_ae_mode) {
+    case AE_CTRL_MODE_AUTO:
+        return "AUTO";
+    case AE_CTRL_MODE_MANUAL_SHUTTER:
+        return "MANUAL-S";
+    case AE_CTRL_MODE_MANUAL_SHUTTER_ISO:
+        return "MANUAL-SI";
+    default:
+        return "UNKNOWN";
+    }
 }
 
 static const char *awb_mode_name(void)
@@ -374,6 +388,16 @@ static float current_shutter_value(void)
     return g_shutter_presets[g_shutter_idx];
 }
 
+static int current_iso_value(void)
+{
+    return g_iso_presets[g_iso_idx];
+}
+
+static float current_iso_gain_value(void)
+{
+    return g_iso_gain_presets[g_iso_idx];
+}
+
 static const awb_preset_t *current_awb_preset(void)
 {
     return &g_awb_presets[g_awb_preset_idx];
@@ -384,11 +408,14 @@ static void print_control_status(void)
     char shutter_str[32];
 
     format_shutter(current_shutter_value(), shutter_str, sizeof(shutter_str));
-    printf("[CTRL] AE=%s AWB=%s awb_preset=%s shutter=%s\n",
+    printf("[CTRL] AE=%s ISO=%s AWB=%s awb_preset=%s shutter=%s\n",
            ae_mode_name(),
+           g_ae_mode == AE_CTRL_MODE_MANUAL_SHUTTER_ISO ? "MANUAL" : "AUTO",
            awb_mode_name(),
            current_awb_preset()->name,
            shutter_str);
+    if (g_ae_mode == AE_CTRL_MODE_MANUAL_SHUTTER_ISO)
+        printf("[CTRL] manual ISO=%d gain=%.1fx\n", current_iso_value(), current_iso_gain_value());
 }
 
 static int get_ae_exp_attr(
@@ -449,16 +476,22 @@ static int update_ae_state_from_aiq(void)
 
 #if USE_NEWSTRUCT
     g_ae_on = exp_attr.commCtrl.sw_aeT_opt_mode == RK_AIQ_OP_MODE_AUTO ? 1 : 0;
-    g_ae_mode = (exp_attr.commCtrl.sw_aeT_opt_mode == RK_AIQ_OP_MODE_MANUAL &&
-                 exp_attr.commCtrl.meCtrl.linMe.sw_aeT_manTime_en)
-                    ? AE_CTRL_MODE_MANUAL_SHUTTER
-                    : AE_CTRL_MODE_AUTO;
+    if (exp_attr.commCtrl.sw_aeT_opt_mode == RK_AIQ_OP_MODE_MANUAL &&
+        exp_attr.commCtrl.meCtrl.linMe.sw_aeT_manTime_en) {
+        g_ae_mode = exp_attr.commCtrl.meCtrl.linMe.sw_aeT_manGain_en ?
+            AE_CTRL_MODE_MANUAL_SHUTTER_ISO : AE_CTRL_MODE_MANUAL_SHUTTER;
+    } else {
+        g_ae_mode = AE_CTRL_MODE_AUTO;
+    }
 #else
     g_ae_on = exp_attr.AecOpType == RK_AIQ_OP_MODE_AUTO ? 1 : 0;
-    g_ae_mode = (exp_attr.AecOpType == RK_AIQ_OP_MODE_MANUAL &&
-                 exp_attr.stManual.LinearAE.ManualTimeEn)
-                    ? AE_CTRL_MODE_MANUAL_SHUTTER
-                    : AE_CTRL_MODE_AUTO;
+    if (exp_attr.AecOpType == RK_AIQ_OP_MODE_MANUAL &&
+        exp_attr.stManual.LinearAE.ManualTimeEn) {
+        g_ae_mode = exp_attr.stManual.LinearAE.ManualGainEn ?
+            AE_CTRL_MODE_MANUAL_SHUTTER_ISO : AE_CTRL_MODE_MANUAL_SHUTTER;
+    } else {
+        g_ae_mode = AE_CTRL_MODE_AUTO;
+    }
 #endif
 
     return 0;
@@ -505,7 +538,7 @@ static int set_ae_enabled(int on)
     return 0;
 }
 
-static int apply_manual_shutter(float shutter_sec)
+static int apply_manual_ae(float shutter_sec, int manual_gain, float gain_value)
 {
 #if USE_NEWSTRUCT
     ae_api_expSwAttr_t exp_attr;
@@ -519,34 +552,48 @@ static int apply_manual_shutter(float shutter_sec)
 #if USE_NEWSTRUCT
     exp_attr.commCtrl.sw_aeT_opt_mode = RK_AIQ_OP_MODE_MANUAL;
     exp_attr.commCtrl.meCtrl.linMe.sw_aeT_manTime_en = true;
-    exp_attr.commCtrl.meCtrl.linMe.sw_aeT_manGain_en = false;
+    exp_attr.commCtrl.meCtrl.linMe.sw_aeT_manGain_en = manual_gain ? true : false;
     exp_attr.commCtrl.meCtrl.linMe.sw_aeT_manIspDGain_en = false;
     exp_attr.commCtrl.meCtrl.linMe.sw_aeT_manTime_val = shutter_sec;
+    if (manual_gain)
+        exp_attr.commCtrl.meCtrl.linMe.sw_aeT_manGain_val = gain_value;
     exp_attr.commCtrl.meCtrl.hdrMe.sw_aeT_manTime_en = true;
-    exp_attr.commCtrl.meCtrl.hdrMe.sw_aeT_manGain_en = false;
+    exp_attr.commCtrl.meCtrl.hdrMe.sw_aeT_manGain_en = manual_gain ? true : false;
     exp_attr.commCtrl.meCtrl.hdrMe.sw_aeT_manIspDGain_en = false;
     exp_attr.commCtrl.meCtrl.hdrMe.sw_aeT_manTime_val[0] = shutter_sec;
     exp_attr.commCtrl.meCtrl.hdrMe.sw_aeT_manTime_val[1] = shutter_sec;
     exp_attr.commCtrl.meCtrl.hdrMe.sw_aeT_manTime_val[2] = shutter_sec;
+    if (manual_gain) {
+        exp_attr.commCtrl.meCtrl.hdrMe.sw_aeT_manGain_val[0] = gain_value;
+        exp_attr.commCtrl.meCtrl.hdrMe.sw_aeT_manGain_val[1] = gain_value;
+        exp_attr.commCtrl.meCtrl.hdrMe.sw_aeT_manGain_val[2] = gain_value;
+    }
 #else
     exp_attr.AecOpType = RK_AIQ_OP_MODE_MANUAL;
     exp_attr.stManual.LinearAE.ManualTimeEn = true;
-    exp_attr.stManual.LinearAE.ManualGainEn = false;
+    exp_attr.stManual.LinearAE.ManualGainEn = manual_gain ? true : false;
     exp_attr.stManual.LinearAE.ManualIspDgainEn = false;
     exp_attr.stManual.LinearAE.TimeValue = shutter_sec;
+    if (manual_gain)
+        exp_attr.stManual.LinearAE.GainValue = gain_value;
     exp_attr.stManual.HdrAE.ManualTimeEn = true;
-    exp_attr.stManual.HdrAE.ManualGainEn = false;
+    exp_attr.stManual.HdrAE.ManualGainEn = manual_gain ? true : false;
     exp_attr.stManual.HdrAE.ManualIspDgainEn = false;
     exp_attr.stManual.HdrAE.TimeValue[0] = shutter_sec;
     exp_attr.stManual.HdrAE.TimeValue[1] = shutter_sec;
     exp_attr.stManual.HdrAE.TimeValue[2] = shutter_sec;
+    if (manual_gain) {
+        exp_attr.stManual.HdrAE.GainValue[0] = gain_value;
+        exp_attr.stManual.HdrAE.GainValue[1] = gain_value;
+        exp_attr.stManual.HdrAE.GainValue[2] = gain_value;
+    }
 #endif
 
     if (set_ae_exp_attr(&exp_attr) < 0)
         return -1;
 
     g_ae_on = 0;
-    g_ae_mode = AE_CTRL_MODE_MANUAL_SHUTTER;
+    g_ae_mode = manual_gain ? AE_CTRL_MODE_MANUAL_SHUTTER_ISO : AE_CTRL_MODE_MANUAL_SHUTTER;
     return 0;
 }
 
@@ -573,11 +620,41 @@ static void step_shutter(int delta)
     }
 
     g_shutter_idx = new_idx;
-    if (apply_manual_shutter(current_shutter_value()) < 0)
+    if (apply_manual_ae(current_shutter_value(),
+                        g_ae_mode == AE_CTRL_MODE_MANUAL_SHUTTER_ISO,
+                        current_iso_gain_value()) < 0)
         return;
 
     format_shutter(current_shutter_value(), shutter_str, sizeof(shutter_str));
     printf("[AE] manual shutter = %s\n", shutter_str);
+}
+
+static void step_iso(int delta)
+{
+    int new_idx;
+
+    if (!g_aiq_ctx) {
+        printf("[3A] rkaiq not available\n");
+        return;
+    }
+
+    new_idx = g_iso_idx + delta;
+    if (new_idx < 0)
+        new_idx = 0;
+    if (new_idx >= (int)(sizeof(g_iso_presets) / sizeof(g_iso_presets[0])))
+        new_idx = (int)(sizeof(g_iso_presets) / sizeof(g_iso_presets[0])) - 1;
+
+    if (new_idx == g_iso_idx && g_ae_mode == AE_CTRL_MODE_MANUAL_SHUTTER_ISO) {
+        printf("[AE] ISO already at %d\n", current_iso_value());
+        return;
+    }
+
+    g_iso_idx = new_idx;
+    if (apply_manual_ae(current_shutter_value(), 1, current_iso_gain_value()) < 0)
+        return;
+
+    printf("[AE] manual ISO = %d (gain %.1fx)\n",
+           current_iso_value(), current_iso_gain_value());
 }
 
 static int update_awb_state_from_aiq(void)
@@ -709,7 +786,7 @@ static void toggle_ae(void)
     if (update_ae_state_from_aiq() < 0)
         return;
     if (g_ae_mode == AE_CTRL_MODE_AUTO) {
-        if (apply_manual_shutter(current_shutter_value()) < 0)
+        if (apply_manual_ae(current_shutter_value(), 0, current_iso_gain_value()) < 0)
             return;
         format_shutter(current_shutter_value(), shutter_str, sizeof(shutter_str));
         printf("[AE] MANUAL shutter=%s\n", shutter_str);
@@ -829,6 +906,8 @@ static void print_controls_help(void)
     printf("  'e'  Toggle AE auto/manual shutter -- currently %s\n", ae_mode_name());
     printf("  '['  Shorter shutter -- current %s\n", shutter_str);
     printf("  ']'  Longer shutter  -- current %s\n", shutter_str);
+    printf("  '-'  Lower ISO -- current %d\n", current_iso_value());
+    printf("  '='  Higher ISO -- current %d\n", current_iso_value());
     printf("  'w'  Toggle AWB auto/manual preset -- currently %s\n", awb_mode_name());
     printf("  ','  Cooler AWB preset -- current %s\n", current_awb_preset()->name);
     printf("  '.'  Warmer AWB preset -- current %s\n", current_awb_preset()->name);
@@ -895,6 +974,12 @@ static void mainloop(const char *dev_name, int width, int height,
                 case ']':
                     step_shutter(1);
                     break;
+                case '-': case '_':
+                    step_iso(-1);
+                    break;
+                case '=': case '+':
+                    step_iso(1);
+                    break;
                 case 'w': case 'W':
                     toggle_awb();
                     break;
@@ -957,8 +1042,9 @@ static void mainloop(const char *dev_name, int width, int height,
             char shutter_str[32];
 
             format_shutter(current_shutter_value(), shutter_str, sizeof(shutter_str));
-            printf("Frame %u AE=%s AWB=%s awb_preset=%s shutter=%s\n", frame_num,
-                   ae_mode_name(), awb_mode_name(), current_awb_preset()->name, shutter_str);
+            printf("Frame %u AE=%s ISO=%d AWB=%s awb_preset=%s shutter=%s\n", frame_num,
+                   ae_mode_name(), current_iso_value(),
+                   awb_mode_name(), current_awb_preset()->name, shutter_str);
         }
         frame_num++;
     }
@@ -987,6 +1073,8 @@ static void usage(const char *prog)
            "  e  Toggle AE auto/manual shutter\n"
            "  [  Shorter shutter\n"
            "  ]  Longer shutter\n"
+           "  -  Lower ISO\n"
+           "  =  Higher ISO\n"
            "  w  Toggle AWB auto/manual preset\n"
            "  ,  Cooler AWB preset\n"
            "  .  Warmer AWB preset\n"
