@@ -63,6 +63,13 @@ typedef struct {
     const char *name;
 } anti_flicker_mode_t;
 
+typedef struct {
+    opMode_t mode;
+    short pos;
+    rk_aiq_af_focusrange range;
+    int range_valid;
+} focus_state_t;
+
 static int g_fd = -1;
 static int g_running = 1;
 
@@ -73,6 +80,7 @@ static ae_ctrl_mode_t g_ae_mode = AE_CTRL_MODE_AUTO;
 static awb_ctrl_mode_t g_awb_mode = AWB_CTRL_MODE_AUTO;
 static int g_ae_lock_on = 0;
 static int g_awb_lock_on = 0;
+static focus_state_t g_focus_state = { OP_AUTO, 0, {0, 0}, 0 };
 
 /* rkaiq context - non-NULL when 3A server is not running and we own 3A */
 static rk_aiq_sys_ctx_t *g_aiq_ctx = NULL;
@@ -128,6 +136,7 @@ static int query_ae_info(
 #endif
 );
 static int query_awb_info(rk_aiq_wb_querry_info_t *wb_info);
+static int update_focus_state_from_aiq(void);
 
 struct buffer {
     void  *start;
@@ -442,6 +451,20 @@ static const awb_preset_t *current_awb_preset(void)
     return &g_awb_presets[g_awb_preset_idx];
 }
 
+static const char *focus_mode_name(opMode_t mode)
+{
+    switch (mode) {
+    case OP_AUTO:
+        return "AUTO";
+    case OP_MANUAL:
+        return "MANUAL";
+    case OP_SEMI_AUTO:
+        return "SEMI";
+    default:
+        return "UNKNOWN";
+    }
+}
+
 static void print_control_status(void)
 {
     char shutter_str[32];
@@ -455,7 +478,7 @@ static void print_control_status(void)
 #endif
 
     format_shutter(current_shutter_value(), shutter_str, sizeof(shutter_str));
-    printf("[CTRL] AE=%s%s ISO=%s EV=%+.1f AFlicker=%s AWB=%s%s awb_preset=%s shutter=%s\n",
+    printf("[CTRL] AE=%s%s ISO=%s EV=%+.1f AFlicker=%s AWB=%s%s awb_preset=%s AF=%s shutter=%s\n",
            ae_mode_name(),
            g_ae_lock_on ? "(LOCK)" : "",
            g_ae_mode == AE_CTRL_MODE_MANUAL_SHUTTER_ISO ? "MANUAL" : "AUTO",
@@ -464,9 +487,15 @@ static void print_control_status(void)
            awb_mode_name(),
            g_awb_lock_on ? "(LOCK)" : "",
            current_awb_preset()->name,
+           focus_mode_name(g_focus_state.mode),
            shutter_str);
     if (g_ae_mode == AE_CTRL_MODE_MANUAL_SHUTTER_ISO)
         printf("[CTRL] manual ISO=%d gain=%.1fx\n", current_iso_value(), current_iso_gain_value());
+    if (update_focus_state_from_aiq() == 0 && g_focus_state.range_valid) {
+        printf("[AF-REAL] mode=%s pos=%d range=[%d,%d]\n",
+               focus_mode_name(g_focus_state.mode), g_focus_state.pos,
+               g_focus_state.range.min_pos, g_focus_state.range.max_pos);
+    }
 
     if (g_aiq_ctx) {
         if (query_ae_info(&ae_info) == 0)
@@ -690,6 +719,62 @@ static int set_anti_flicker_mode(expPwrLineFreq_t freq)
     }
 
     return update_anti_flicker_state_from_aiq();
+}
+
+static int update_focus_state_from_aiq(void)
+{
+    opMode_t mode = OP_AUTO;
+    short pos = 0;
+    rk_aiq_af_focusrange range;
+    XCamReturn ret;
+
+    if (!g_aiq_ctx)
+        return -1;
+
+    memset(&range, 0, sizeof(range));
+
+    ret = rk_aiq_uapi2_getFocusMode(g_aiq_ctx, &mode);
+    if (ret != XCAM_RETURN_NO_ERROR) {
+        fprintf(stderr, "[AF] getFocusMode failed: %d\n", ret);
+        return -1;
+    }
+
+    ret = rk_aiq_uapi2_getFocusPosition(g_aiq_ctx, &pos);
+    if (ret != XCAM_RETURN_NO_ERROR) {
+        fprintf(stderr, "[AF] getFocusPosition failed: %d\n", ret);
+        return -1;
+    }
+
+    ret = rk_aiq_uapi2_getFocusRange(g_aiq_ctx, &range);
+    if (ret != XCAM_RETURN_NO_ERROR) {
+        fprintf(stderr, "[AF] getFocusRange failed: %d\n", ret);
+        g_focus_state.mode = mode;
+        g_focus_state.pos = pos;
+        g_focus_state.range_valid = 0;
+        return -1;
+    }
+
+    g_focus_state.mode = mode;
+    g_focus_state.pos = pos;
+    g_focus_state.range = range;
+    g_focus_state.range_valid = 1;
+    return 0;
+}
+
+static int set_focus_mode(opMode_t mode)
+{
+    XCamReturn ret;
+
+    if (!g_aiq_ctx)
+        return -1;
+
+    ret = rk_aiq_uapi2_setFocusMode(g_aiq_ctx, mode);
+    if (ret != XCAM_RETURN_NO_ERROR) {
+        fprintf(stderr, "[AF] setFocusMode failed: %d\n", ret);
+        return -1;
+    }
+
+    return update_focus_state_from_aiq();
 }
 
 static int update_ev_state_from_aiq(void)
@@ -1014,6 +1099,87 @@ static void cycle_anti_flicker(void)
     printf("[AE] anti-flicker = %s\n", current_anti_flicker_mode()->name);
 }
 
+static void toggle_focus_mode(void)
+{
+    if (!g_aiq_ctx) {
+        printf("[3A] rkaiq not available\n");
+        return;
+    }
+
+    if (update_focus_state_from_aiq() < 0)
+        return;
+
+    if (g_focus_state.mode == OP_MANUAL) {
+        if (set_focus_mode(OP_AUTO) < 0)
+            return;
+    } else {
+        if (set_focus_mode(OP_MANUAL) < 0)
+            return;
+    }
+
+    printf("[AF] %s\n", focus_mode_name(g_focus_state.mode));
+}
+
+static void step_focus_position(int delta)
+{
+    short new_pos;
+    XCamReturn ret;
+
+    if (!g_aiq_ctx) {
+        printf("[3A] rkaiq not available\n");
+        return;
+    }
+
+    if (update_focus_state_from_aiq() < 0)
+        return;
+    if (!g_focus_state.range_valid) {
+        printf("[AF] focus range unavailable\n");
+        return;
+    }
+    if (g_focus_state.mode != OP_MANUAL) {
+        if (set_focus_mode(OP_MANUAL) < 0)
+            return;
+    }
+
+    new_pos = g_focus_state.pos + delta;
+    if (new_pos < g_focus_state.range.min_pos)
+        new_pos = g_focus_state.range.min_pos;
+    if (new_pos > g_focus_state.range.max_pos)
+        new_pos = g_focus_state.range.max_pos;
+    if (new_pos == g_focus_state.pos) {
+        printf("[AF] focus already at %d\n", g_focus_state.pos);
+        return;
+    }
+
+    ret = rk_aiq_uapi2_setFocusPosition(g_aiq_ctx, new_pos);
+    if (ret != XCAM_RETURN_NO_ERROR) {
+        fprintf(stderr, "[AF] setFocusPosition failed: %d\n", ret);
+        return;
+    }
+
+    if (update_focus_state_from_aiq() < 0)
+        return;
+    printf("[AF] manual focus pos=%d\n", g_focus_state.pos);
+}
+
+static void oneshot_focus(void)
+{
+    XCamReturn ret;
+
+    if (!g_aiq_ctx) {
+        printf("[3A] rkaiq not available\n");
+        return;
+    }
+
+    ret = rk_aiq_uapi2_oneshotFocus(g_aiq_ctx);
+    if (ret != XCAM_RETURN_NO_ERROR) {
+        fprintf(stderr, "[AF] oneshotFocus failed: %d\n", ret);
+        return;
+    }
+
+    printf("[AF] oneshot trigger\n");
+}
+
 static int update_awb_state_from_aiq(void)
 {
     opMode_t mode = OP_INVAL;
@@ -1308,6 +1474,7 @@ static int init_rkaiq(const char *dev_name, int width, int height)
         g_ev_idx = 4;
     if (update_anti_flicker_state_from_aiq() < 0)
         g_anti_flicker_idx = 0;
+    update_focus_state_from_aiq();
     if (update_awb_state_from_aiq() < 0)
         g_awb_on = 1;
     g_ae_lock_on = 0;
@@ -1346,6 +1513,10 @@ static void print_controls_help(void)
     printf("  ','  Cooler AWB preset -- current %s\n", current_awb_preset()->name);
     printf("  '.'  Warmer AWB preset -- current %s\n", current_awb_preset()->name);
     printf("  'o'  Toggle AWB lock -- currently %s\n", g_awb_lock_on ? "LOCK" : "UNLOCK");
+    printf("  'x'  Toggle AF auto/manual -- currently %s\n", focus_mode_name(g_focus_state.mode));
+    printf("  'n'  Focus nearer -- current %d\n", g_focus_state.pos);
+    printf("  'm'  Focus farther -- current %d\n", g_focus_state.pos);
+    printf("  't'  Trigger one-shot AF\n");
     printf("  'p'  Print current control status\n");
     printf("  'h'  Show this help\n");
     printf("  'q'  Quit\n");
@@ -1439,6 +1610,18 @@ static void mainloop(const char *dev_name, int width, int height,
                 case 'o': case 'O':
                     toggle_awb_lock();
                     break;
+                case 'x': case 'X':
+                    toggle_focus_mode();
+                    break;
+                case 'n': case 'N':
+                    step_focus_position(-1);
+                    break;
+                case 'm': case 'M':
+                    step_focus_position(1);
+                    break;
+                case 't': case 'T':
+                    oneshot_focus();
+                    break;
                 case 'p': case 'P':
                     print_control_status();
                     break;
@@ -1523,6 +1706,10 @@ static void usage(const char *prog)
            "  ,  Cooler AWB preset\n"
            "  .  Warmer AWB preset\n"
            "  o  Toggle AWB lock\n"
+           "  x  Toggle AF auto/manual\n"
+           "  n  Focus nearer\n"
+           "  m  Focus farther\n"
+           "  t  Trigger one-shot AF\n"
            "  p  Print current control status\n"
            "  h  Show controls help\n"
            "  q  Quit\n",
