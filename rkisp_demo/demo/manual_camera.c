@@ -58,6 +58,11 @@ typedef struct {
     rk_aiq_wb_gain_t gain;
 } awb_preset_t;
 
+typedef struct {
+    expPwrLineFreq_t mode;
+    const char *name;
+} anti_flicker_mode_t;
+
 static int g_fd = -1;
 static int g_running = 1;
 
@@ -97,6 +102,13 @@ static const float g_ev_presets[] = {
     -2.0f, -1.5f, -1.0f, -0.5f, 0.0f, 0.5f, 1.0f, 1.5f, 2.0f,
 };
 static int g_ev_idx = 4; /* default EV 0 */
+
+static const anti_flicker_mode_t g_anti_flicker_modes[] = {
+    { EXP_PWR_LINE_FREQ_DIS,  "OFF" },
+    { EXP_PWR_LINE_FREQ_50HZ, "50Hz" },
+    { EXP_PWR_LINE_FREQ_60HZ, "60Hz" },
+};
+static int g_anti_flicker_idx = 0;
 
 static const awb_preset_t g_awb_presets[] = {
     { "Incandescent", {2.10f, 1.00f, 1.00f, 1.55f} },
@@ -420,6 +432,11 @@ static float current_ev_value(void)
     return g_ev_presets[g_ev_idx];
 }
 
+static const anti_flicker_mode_t *current_anti_flicker_mode(void)
+{
+    return &g_anti_flicker_modes[g_anti_flicker_idx];
+}
+
 static const awb_preset_t *current_awb_preset(void)
 {
     return &g_awb_presets[g_awb_preset_idx];
@@ -438,11 +455,12 @@ static void print_control_status(void)
 #endif
 
     format_shutter(current_shutter_value(), shutter_str, sizeof(shutter_str));
-    printf("[CTRL] AE=%s%s ISO=%s EV=%+.1f AWB=%s%s awb_preset=%s shutter=%s\n",
+    printf("[CTRL] AE=%s%s ISO=%s EV=%+.1f AFlicker=%s AWB=%s%s awb_preset=%s shutter=%s\n",
            ae_mode_name(),
            g_ae_lock_on ? "(LOCK)" : "",
            g_ae_mode == AE_CTRL_MODE_MANUAL_SHUTTER_ISO ? "MANUAL" : "AUTO",
            current_ev_value(),
+           current_anti_flicker_mode()->name,
            awb_mode_name(),
            g_awb_lock_on ? "(LOCK)" : "",
            current_awb_preset()->name,
@@ -630,6 +648,48 @@ static int query_awb_info(rk_aiq_wb_querry_info_t *wb_info)
     }
 
     return 0;
+}
+
+static int update_anti_flicker_state_from_aiq(void)
+{
+    expPwrLineFreq_t freq = EXP_PWR_LINE_FREQ_DIS;
+    XCamReturn ret;
+    size_t i;
+
+    if (!g_aiq_ctx)
+        return -1;
+
+    ret = rk_aiq_uapi2_getExpPwrLineFreqMode(g_aiq_ctx, &freq);
+    if (ret != XCAM_RETURN_NO_ERROR) {
+        fprintf(stderr, "[AE] getExpPwrLineFreqMode failed: %d\n", ret);
+        return -1;
+    }
+
+    for (i = 0; i < sizeof(g_anti_flicker_modes) / sizeof(g_anti_flicker_modes[0]); ++i) {
+        if (g_anti_flicker_modes[i].mode == freq) {
+            g_anti_flicker_idx = (int)i;
+            return 0;
+        }
+    }
+
+    g_anti_flicker_idx = 0;
+    return 0;
+}
+
+static int set_anti_flicker_mode(expPwrLineFreq_t freq)
+{
+    XCamReturn ret;
+
+    if (!g_aiq_ctx)
+        return -1;
+
+    ret = rk_aiq_uapi2_setExpPwrLineFreqMode(g_aiq_ctx, freq);
+    if (ret != XCAM_RETURN_NO_ERROR) {
+        fprintf(stderr, "[AE] setExpPwrLineFreqMode failed: %d\n", ret);
+        return -1;
+    }
+
+    return update_anti_flicker_state_from_aiq();
 }
 
 static int update_ev_state_from_aiq(void)
@@ -935,6 +995,25 @@ static void step_ev(int delta)
         printf("[AE] EV preset = %+.1f (takes effect when AE AUTO)\n", current_ev_value());
 }
 
+static void cycle_anti_flicker(void)
+{
+    int new_idx;
+
+    if (!g_aiq_ctx) {
+        printf("[3A] rkaiq not available\n");
+        return;
+    }
+
+    new_idx = g_anti_flicker_idx + 1;
+    if (new_idx >= (int)(sizeof(g_anti_flicker_modes) / sizeof(g_anti_flicker_modes[0])))
+        new_idx = 0;
+
+    if (set_anti_flicker_mode(g_anti_flicker_modes[new_idx].mode) < 0)
+        return;
+
+    printf("[AE] anti-flicker = %s\n", current_anti_flicker_mode()->name);
+}
+
 static int update_awb_state_from_aiq(void)
 {
     opMode_t mode = OP_INVAL;
@@ -1227,6 +1306,8 @@ static int init_rkaiq(const char *dev_name, int width, int height)
         g_ae_on = 1;
     if (update_ev_state_from_aiq() < 0)
         g_ev_idx = 4;
+    if (update_anti_flicker_state_from_aiq() < 0)
+        g_anti_flicker_idx = 0;
     if (update_awb_state_from_aiq() < 0)
         g_awb_on = 1;
     g_ae_lock_on = 0;
@@ -1259,6 +1340,7 @@ static void print_controls_help(void)
     printf("  '='  Higher ISO -- current %d\n", current_iso_value());
     printf("  'j'  Lower EV -- current %+.1f\n", current_ev_value());
     printf("  'k'  Higher EV -- current %+.1f\n", current_ev_value());
+    printf("  'f'  Cycle anti-flicker -- current %s\n", current_anti_flicker_mode()->name);
     printf("  'l'  Toggle AE lock -- currently %s\n", g_ae_lock_on ? "LOCK" : "UNLOCK");
     printf("  'w'  Toggle AWB auto/manual preset -- currently %s\n", awb_mode_name());
     printf("  ','  Cooler AWB preset -- current %s\n", current_awb_preset()->name);
@@ -1339,6 +1421,9 @@ static void mainloop(const char *dev_name, int width, int height,
                 case 'k': case 'K':
                     step_ev(1);
                     break;
+                case 'f': case 'F':
+                    cycle_anti_flicker();
+                    break;
                 case 'l': case 'L':
                     toggle_ae_lock();
                     break;
@@ -1413,9 +1498,9 @@ static void mainloop(const char *dev_name, int width, int height,
 #endif
 
             format_shutter(current_shutter_value(), shutter_str, sizeof(shutter_str));
-            printf("Frame %u AE=%s%s ISO=%d EV=%+.1f AWB=%s%s awb_preset=%s shutter=%s\n", frame_num,
+            printf("Frame %u AE=%s%s ISO=%d EV=%+.1f AFlicker=%s AWB=%s%s awb_preset=%s shutter=%s\n", frame_num,
                    ae_mode_name(), g_ae_lock_on ? "(LOCK)" : "",
-                   current_iso_value(), current_ev_value(),
+                   current_iso_value(), current_ev_value(), current_anti_flicker_mode()->name,
                    awb_mode_name(), g_awb_lock_on ? "(LOCK)" : "",
                    current_awb_preset()->name, shutter_str);
             if (query_ae_info(&ae_info) == 0) {
@@ -1482,6 +1567,7 @@ static void usage(const char *prog)
            "  =  Higher ISO\n"
            "  j  Lower EV\n"
            "  k  Higher EV\n"
+           "  f  Cycle anti-flicker (Off/50Hz/60Hz)\n"
            "  l  Toggle AE lock\n"
            "  w  Toggle AWB auto/manual preset\n"
            "  ,  Cooler AWB preset\n"
