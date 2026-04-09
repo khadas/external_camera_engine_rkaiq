@@ -1487,56 +1487,6 @@ static void mainloop(const char *dev_name, int width, int height,
             break;
         }
 
-        static unsigned int frame_num = 0;
-        if ((frame_num % 30) == 0) {
-            char shutter_str[32];
-            rk_aiq_wb_querry_info_t wb_info;
-#if USE_NEWSTRUCT
-            ae_api_queryInfo_t ae_info;
-#else
-            Uapi_ExpQueryInfo_t ae_info;
-#endif
-
-            format_shutter(current_shutter_value(), shutter_str, sizeof(shutter_str));
-            printf("Frame %u AE=%s%s ISO=%d EV=%+.1f AFlicker=%s AWB=%s%s awb_preset=%s shutter=%s\n", frame_num,
-                   ae_mode_name(), g_ae_lock_on ? "(LOCK)" : "",
-                   current_iso_value(), current_ev_value(), current_anti_flicker_mode()->name,
-                   awb_mode_name(), g_awb_lock_on ? "(LOCK)" : "",
-                   current_awb_preset()->name, shutter_str);
-            if (query_ae_info(&ae_info) == 0) {
-                char real_shutter_str[32];
-
-#if USE_NEWSTRUCT
-                format_shutter(ae_info.linExpInfo.expParam.integration_time,
-                               real_shutter_str, sizeof(real_shutter_str));
-                printf("  AE real: shutter=%s again=%.3fx isp_dgain=%.3fx iso=%d luma=%.2f converged=%s\n",
-                       real_shutter_str,
-                       ae_info.linExpInfo.expParam.analog_gain,
-                       ae_info.linExpInfo.expParam.isp_dgain,
-                       ae_info.linExpInfo.expParam.iso,
-                       ae_info.linExpInfo.meanLuma,
-                       ae_info.isConverged ? "yes" : "no");
-#else
-                format_shutter(ae_info.LinAeInfo.LinearExp.integration_time,
-                               real_shutter_str, sizeof(real_shutter_str));
-                printf("  AE real: shutter=%s again=%.3fx isp_dgain=%.3fx iso=%d luma=%.2f converged=%s\n",
-                       real_shutter_str,
-                       ae_info.LinAeInfo.LinearExp.analog_gain,
-                       ae_info.LinAeInfo.LinearExp.isp_dgain,
-                       ae_info.LinAeInfo.LinearExp.iso,
-                       ae_info.LinAeInfo.MeanLuma,
-                       ae_info.IsConverged ? "yes" : "no");
-#endif
-            }
-            if (query_awb_info(&wb_info) == 0) {
-                printf("  AWB real: gain=[%.3f %.3f %.3f %.3f] cct=%.0f lv=%u converged=%s\n",
-                       wb_info.gain.rgain, wb_info.gain.grgain,
-                       wb_info.gain.gbgain, wb_info.gain.bgain,
-                       wb_info.cctGloabl.CCT, wb_info.LVValue,
-                       wb_info.awbConverged ? "yes" : "no");
-            }
-        }
-        frame_num++;
     }
 
     /* Restore stdin flags */
