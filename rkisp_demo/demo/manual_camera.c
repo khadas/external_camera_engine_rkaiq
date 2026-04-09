@@ -34,6 +34,7 @@
 
 #include "drmDsp.h"
 #include "uAPI2/rk_aiq_user_api2_ae.h"
+#include "uAPI2/rk_aiq_user_api2_awb.h"
 #include "uAPI2/rk_aiq_user_api2_imgproc.h"
 #include "uAPI2/rk_aiq_user_api2_sysctl.h"
 
@@ -65,6 +66,8 @@ static int g_ae_on = 1;
 static int g_awb_on = 1;
 static ae_ctrl_mode_t g_ae_mode = AE_CTRL_MODE_AUTO;
 static awb_ctrl_mode_t g_awb_mode = AWB_CTRL_MODE_AUTO;
+static int g_ae_lock_on = 0;
+static int g_awb_lock_on = 0;
 
 /* rkaiq context - non-NULL when 3A server is not running and we own 3A */
 static rk_aiq_sys_ctx_t *g_aiq_ctx = NULL;
@@ -418,11 +421,13 @@ static void print_control_status(void)
     char shutter_str[32];
 
     format_shutter(current_shutter_value(), shutter_str, sizeof(shutter_str));
-    printf("[CTRL] AE=%s ISO=%s EV=%+.1f AWB=%s awb_preset=%s shutter=%s\n",
+    printf("[CTRL] AE=%s%s ISO=%s EV=%+.1f AWB=%s%s awb_preset=%s shutter=%s\n",
            ae_mode_name(),
+           g_ae_lock_on ? "(LOCK)" : "",
            g_ae_mode == AE_CTRL_MODE_MANUAL_SHUTTER_ISO ? "MANUAL" : "AUTO",
            current_ev_value(),
            awb_mode_name(),
+           g_awb_lock_on ? "(LOCK)" : "",
            current_awb_preset()->name,
            shutter_str);
     if (g_ae_mode == AE_CTRL_MODE_MANUAL_SHUTTER_ISO)
@@ -611,6 +616,23 @@ static int update_ae_state_from_aiq(void)
     return 0;
 }
 
+static int set_ae_lock_enabled(int on)
+{
+    XCamReturn ret;
+
+    if (!g_aiq_ctx)
+        return -1;
+
+    ret = rk_aiq_uapi2_setAeLock(g_aiq_ctx, on ? true : false);
+    if (ret != XCAM_RETURN_NO_ERROR) {
+        fprintf(stderr, "[AE] setAeLock failed: %d\n", ret);
+        return -1;
+    }
+
+    g_ae_lock_on = on ? 1 : 0;
+    return 0;
+}
+
 static int set_ae_enabled(int on)
 {
 #if USE_NEWSTRUCT
@@ -649,6 +671,8 @@ static int set_ae_enabled(int on)
 
     g_ae_on = on ? 1 : 0;
     g_ae_mode = on ? AE_CTRL_MODE_AUTO : AE_CTRL_MODE_MANUAL_SHUTTER;
+    if (!on)
+        g_ae_lock_on = 0;
     return 0;
 }
 
@@ -706,6 +730,8 @@ static int apply_manual_ae(float shutter_sec, int manual_gain, float gain_value)
     if (set_ae_exp_attr(&exp_attr) < 0)
         return -1;
 
+    if (g_ae_lock_on)
+        g_ae_lock_on = 0;
     g_ae_on = 0;
     g_ae_mode = manual_gain ? AE_CTRL_MODE_MANUAL_SHUTTER_ISO : AE_CTRL_MODE_MANUAL_SHUTTER;
     return 0;
@@ -859,8 +885,30 @@ static int set_awb_enabled(int on)
         }
         g_awb_on = 0;
         g_awb_mode = AWB_CTRL_MODE_MANUAL_PRESET;
+        g_awb_lock_on = 0;
         return 0;
     }
+}
+
+static int set_awb_lock_enabled(int on)
+{
+    XCamReturn ret;
+
+    if (!g_aiq_ctx)
+        return -1;
+
+    if (on)
+        ret = rk_aiq_user_api2_awb_Lock(g_aiq_ctx);
+    else
+        ret = rk_aiq_user_api2_awb_Unlock(g_aiq_ctx);
+
+    if (ret != XCAM_RETURN_NO_ERROR) {
+        fprintf(stderr, "[AWB] %s failed: %d\n", on ? "Lock" : "Unlock", ret);
+        return -1;
+    }
+
+    g_awb_lock_on = on ? 1 : 0;
+    return 0;
 }
 
 static int apply_manual_awb_preset(const awb_preset_t *preset)
@@ -887,6 +935,7 @@ static int apply_manual_awb_preset(const awb_preset_t *preset)
 
     g_awb_on = 0;
     g_awb_mode = AWB_CTRL_MODE_MANUAL_PRESET;
+    g_awb_lock_on = 0;
     return 0;
 }
 
@@ -930,6 +979,8 @@ static void toggle_ae(void)
     if (update_ae_state_from_aiq() < 0)
         return;
     if (g_ae_mode == AE_CTRL_MODE_AUTO) {
+        if (g_ae_lock_on && set_ae_lock_enabled(0) < 0)
+            return;
         if (apply_manual_ae(current_shutter_value(), 0, current_iso_gain_value()) < 0)
             return;
         format_shutter(current_shutter_value(), shutter_str, sizeof(shutter_str));
@@ -939,6 +990,26 @@ static void toggle_ae(void)
             return;
         printf("[AE] AUTO\n");
     }
+}
+
+static void toggle_ae_lock(void)
+{
+    if (!g_aiq_ctx) {
+        printf("[3A] rkaiq not available\n");
+        return;
+    }
+
+    if (update_ae_state_from_aiq() < 0)
+        return;
+    if (g_ae_mode != AE_CTRL_MODE_AUTO) {
+        printf("[AE] lock only works in AE AUTO\n");
+        return;
+    }
+
+    if (set_ae_lock_enabled(!g_ae_lock_on) < 0)
+        return;
+
+    printf("[AE] %s\n", g_ae_lock_on ? "LOCK" : "UNLOCK");
 }
 
 /* Toggle AWB on/off via rkaiq uAPI */
@@ -952,6 +1023,8 @@ static void toggle_awb(void)
     if (update_awb_state_from_aiq() < 0)
         return;
     if (g_awb_mode == AWB_CTRL_MODE_AUTO) {
+        if (g_awb_lock_on && set_awb_lock_enabled(0) < 0)
+            return;
         if (apply_manual_awb_preset(current_awb_preset()) < 0)
             return;
         printf("[AWB] MANUAL preset=%s\n", current_awb_preset()->name);
@@ -960,6 +1033,26 @@ static void toggle_awb(void)
             return;
         printf("[AWB] AUTO\n");
     }
+}
+
+static void toggle_awb_lock(void)
+{
+    if (!g_aiq_ctx) {
+        printf("[3A] rkaiq not available\n");
+        return;
+    }
+
+    if (update_awb_state_from_aiq() < 0)
+        return;
+    if (g_awb_mode != AWB_CTRL_MODE_AUTO) {
+        printf("[AWB] lock only works in AWB AUTO\n");
+        return;
+    }
+
+    if (set_awb_lock_enabled(!g_awb_lock_on) < 0)
+        return;
+
+    printf("[AWB] %s\n", g_awb_lock_on ? "LOCK" : "UNLOCK");
 }
 
 /* Init rkaiq 3A context.
@@ -1028,6 +1121,8 @@ static int init_rkaiq(const char *dev_name, int width, int height)
         g_ev_idx = 4;
     if (update_awb_state_from_aiq() < 0)
         g_awb_on = 1;
+    g_ae_lock_on = 0;
+    g_awb_lock_on = 0;
 
     printf("[3A] initialized: AE=%s, AWB=%s\n",
            g_ae_on ? "ON" : "OFF", g_awb_on ? "ON" : "OFF");
@@ -1056,9 +1151,11 @@ static void print_controls_help(void)
     printf("  '='  Higher ISO -- current %d\n", current_iso_value());
     printf("  'j'  Lower EV -- current %+.1f\n", current_ev_value());
     printf("  'k'  Higher EV -- current %+.1f\n", current_ev_value());
+    printf("  'l'  Toggle AE lock -- currently %s\n", g_ae_lock_on ? "LOCK" : "UNLOCK");
     printf("  'w'  Toggle AWB auto/manual preset -- currently %s\n", awb_mode_name());
     printf("  ','  Cooler AWB preset -- current %s\n", current_awb_preset()->name);
     printf("  '.'  Warmer AWB preset -- current %s\n", current_awb_preset()->name);
+    printf("  'o'  Toggle AWB lock -- currently %s\n", g_awb_lock_on ? "LOCK" : "UNLOCK");
     printf("  'p'  Print current control status\n");
     printf("  'h'  Show this help\n");
     printf("  'q'  Quit\n");
@@ -1134,6 +1231,9 @@ static void mainloop(const char *dev_name, int width, int height,
                 case 'k': case 'K':
                     step_ev(1);
                     break;
+                case 'l': case 'L':
+                    toggle_ae_lock();
+                    break;
                 case 'w': case 'W':
                     toggle_awb();
                     break;
@@ -1142,6 +1242,9 @@ static void mainloop(const char *dev_name, int width, int height,
                     break;
                 case '.':
                     step_awb_preset(1);
+                    break;
+                case 'o': case 'O':
+                    toggle_awb_lock();
                     break;
                 case 'p': case 'P':
                     print_control_status();
@@ -1196,9 +1299,11 @@ static void mainloop(const char *dev_name, int width, int height,
             char shutter_str[32];
 
             format_shutter(current_shutter_value(), shutter_str, sizeof(shutter_str));
-            printf("Frame %u AE=%s ISO=%d EV=%+.1f AWB=%s awb_preset=%s shutter=%s\n", frame_num,
-                   ae_mode_name(), current_iso_value(), current_ev_value(),
-                   awb_mode_name(), current_awb_preset()->name, shutter_str);
+            printf("Frame %u AE=%s%s ISO=%d EV=%+.1f AWB=%s%s awb_preset=%s shutter=%s\n", frame_num,
+                   ae_mode_name(), g_ae_lock_on ? "(LOCK)" : "",
+                   current_iso_value(), current_ev_value(),
+                   awb_mode_name(), g_awb_lock_on ? "(LOCK)" : "",
+                   current_awb_preset()->name, shutter_str);
         }
         frame_num++;
     }
@@ -1231,9 +1336,11 @@ static void usage(const char *prog)
            "  =  Higher ISO\n"
            "  j  Lower EV\n"
            "  k  Higher EV\n"
+           "  l  Toggle AE lock\n"
            "  w  Toggle AWB auto/manual preset\n"
            "  ,  Cooler AWB preset\n"
            "  .  Warmer AWB preset\n"
+           "  o  Toggle AWB lock\n"
            "  p  Print current control status\n"
            "  h  Show controls help\n"
            "  q  Quit\n",
