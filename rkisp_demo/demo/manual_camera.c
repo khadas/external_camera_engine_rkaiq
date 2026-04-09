@@ -108,6 +108,15 @@ static const awb_preset_t g_awb_presets[] = {
 
 static int g_awb_preset_idx = 2; /* default Daylight */
 
+static int query_ae_info(
+#if USE_NEWSTRUCT
+    ae_api_queryInfo_t *query_info
+#else
+    Uapi_ExpQueryInfo_t *query_info
+#endif
+);
+static int query_awb_info(rk_aiq_wb_querry_info_t *wb_info);
+
 struct buffer {
     void  *start;
     size_t length;
@@ -419,6 +428,14 @@ static const awb_preset_t *current_awb_preset(void)
 static void print_control_status(void)
 {
     char shutter_str[32];
+    rk_aiq_wb_querry_info_t wb_info;
+    int has_ae_info = 0;
+    int has_wb_info = 0;
+#if USE_NEWSTRUCT
+    ae_api_queryInfo_t ae_info;
+#else
+    Uapi_ExpQueryInfo_t ae_info;
+#endif
 
     format_shutter(current_shutter_value(), shutter_str, sizeof(shutter_str));
     printf("[CTRL] AE=%s%s ISO=%s EV=%+.1f AWB=%s%s awb_preset=%s shutter=%s\n",
@@ -432,6 +449,57 @@ static void print_control_status(void)
            shutter_str);
     if (g_ae_mode == AE_CTRL_MODE_MANUAL_SHUTTER_ISO)
         printf("[CTRL] manual ISO=%d gain=%.1fx\n", current_iso_value(), current_iso_gain_value());
+
+    if (g_aiq_ctx) {
+        if (query_ae_info(&ae_info) == 0)
+            has_ae_info = 1;
+        if (query_awb_info(&wb_info) == 0)
+            has_wb_info = 1;
+    }
+
+    if (has_ae_info) {
+        char real_shutter_str[32];
+        float total_gain;
+
+#if USE_NEWSTRUCT
+        format_shutter(ae_info.linExpInfo.expParam.integration_time,
+                       real_shutter_str, sizeof(real_shutter_str));
+        total_gain = ae_info.linExpInfo.expParam.analog_gain *
+                     ae_info.linExpInfo.expParam.isp_dgain;
+        printf("[AE-REAL] shutter=%s again=%.3fx isp_dgain=%.3fx total=%.3fx iso=%d luma=%.2f converged=%s envLv=%.2f\n",
+               real_shutter_str,
+               ae_info.linExpInfo.expParam.analog_gain,
+               ae_info.linExpInfo.expParam.isp_dgain,
+               total_gain,
+               ae_info.linExpInfo.expParam.iso,
+               ae_info.linExpInfo.meanLuma,
+               ae_info.isConverged ? "yes" : "no",
+               ae_info.gblEnvLv);
+#else
+        format_shutter(ae_info.LinAeInfo.LinearExp.integration_time,
+                       real_shutter_str, sizeof(real_shutter_str));
+        total_gain = ae_info.LinAeInfo.LinearExp.analog_gain *
+                     ae_info.LinAeInfo.LinearExp.isp_dgain;
+        printf("[AE-REAL] shutter=%s again=%.3fx isp_dgain=%.3fx total=%.3fx iso=%d luma=%.2f converged=%s envLv=%.2f\n",
+               real_shutter_str,
+               ae_info.LinAeInfo.LinearExp.analog_gain,
+               ae_info.LinAeInfo.LinearExp.isp_dgain,
+               total_gain,
+               ae_info.LinAeInfo.LinearExp.iso,
+               ae_info.LinAeInfo.MeanLuma,
+               ae_info.IsConverged ? "yes" : "no",
+               ae_info.GlobalEnvLv);
+#endif
+    }
+
+    if (has_wb_info) {
+        printf("[AWB-REAL] gain=[%.3f %.3f %.3f %.3f] cct=%.0f cri=%.2f lv=%u converged=%s\n",
+               wb_info.gain.rgain, wb_info.gain.grgain,
+               wb_info.gain.gbgain, wb_info.gain.bgain,
+               wb_info.cctGloabl.CCT, wb_info.cctGloabl.CCRI,
+               wb_info.LVValue,
+               wb_info.awbConverged ? "yes" : "no");
+    }
 }
 
 static int get_ae_exp_attr(
@@ -518,6 +586,46 @@ static int set_lin_exp_attr(
     ret = rk_aiq_user_api2_ae_setLinExpAttr(g_aiq_ctx, *lin_exp_attr);
     if (ret != XCAM_RETURN_NO_ERROR) {
         fprintf(stderr, "[AE] setLinExpAttr failed: %d\n", ret);
+        return -1;
+    }
+
+    return 0;
+}
+
+static int query_ae_info(
+#if USE_NEWSTRUCT
+    ae_api_queryInfo_t *query_info
+#else
+    Uapi_ExpQueryInfo_t *query_info
+#endif
+)
+{
+    XCamReturn ret;
+
+    if (!g_aiq_ctx || !query_info)
+        return -1;
+
+    memset(query_info, 0, sizeof(*query_info));
+    ret = rk_aiq_user_api2_ae_queryExpResInfo(g_aiq_ctx, query_info);
+    if (ret != XCAM_RETURN_NO_ERROR) {
+        fprintf(stderr, "[AE] queryExpResInfo failed: %d\n", ret);
+        return -1;
+    }
+
+    return 0;
+}
+
+static int query_awb_info(rk_aiq_wb_querry_info_t *wb_info)
+{
+    XCamReturn ret;
+
+    if (!g_aiq_ctx || !wb_info)
+        return -1;
+
+    memset(wb_info, 0, sizeof(*wb_info));
+    ret = rk_aiq_user_api2_awb_QueryWBInfo(g_aiq_ctx, wb_info);
+    if (ret != XCAM_RETURN_NO_ERROR) {
+        fprintf(stderr, "[AWB] QueryWBInfo failed: %d\n", ret);
         return -1;
     }
 
@@ -1297,6 +1405,12 @@ static void mainloop(const char *dev_name, int width, int height,
         static unsigned int frame_num = 0;
         if ((frame_num % 30) == 0) {
             char shutter_str[32];
+            rk_aiq_wb_querry_info_t wb_info;
+#if USE_NEWSTRUCT
+            ae_api_queryInfo_t ae_info;
+#else
+            Uapi_ExpQueryInfo_t ae_info;
+#endif
 
             format_shutter(current_shutter_value(), shutter_str, sizeof(shutter_str));
             printf("Frame %u AE=%s%s ISO=%d EV=%+.1f AWB=%s%s awb_preset=%s shutter=%s\n", frame_num,
@@ -1304,6 +1418,38 @@ static void mainloop(const char *dev_name, int width, int height,
                    current_iso_value(), current_ev_value(),
                    awb_mode_name(), g_awb_lock_on ? "(LOCK)" : "",
                    current_awb_preset()->name, shutter_str);
+            if (query_ae_info(&ae_info) == 0) {
+                char real_shutter_str[32];
+
+#if USE_NEWSTRUCT
+                format_shutter(ae_info.linExpInfo.expParam.integration_time,
+                               real_shutter_str, sizeof(real_shutter_str));
+                printf("  AE real: shutter=%s again=%.3fx isp_dgain=%.3fx iso=%d luma=%.2f converged=%s\n",
+                       real_shutter_str,
+                       ae_info.linExpInfo.expParam.analog_gain,
+                       ae_info.linExpInfo.expParam.isp_dgain,
+                       ae_info.linExpInfo.expParam.iso,
+                       ae_info.linExpInfo.meanLuma,
+                       ae_info.isConverged ? "yes" : "no");
+#else
+                format_shutter(ae_info.LinAeInfo.LinearExp.integration_time,
+                               real_shutter_str, sizeof(real_shutter_str));
+                printf("  AE real: shutter=%s again=%.3fx isp_dgain=%.3fx iso=%d luma=%.2f converged=%s\n",
+                       real_shutter_str,
+                       ae_info.LinAeInfo.LinearExp.analog_gain,
+                       ae_info.LinAeInfo.LinearExp.isp_dgain,
+                       ae_info.LinAeInfo.LinearExp.iso,
+                       ae_info.LinAeInfo.MeanLuma,
+                       ae_info.IsConverged ? "yes" : "no");
+#endif
+            }
+            if (query_awb_info(&wb_info) == 0) {
+                printf("  AWB real: gain=[%.3f %.3f %.3f %.3f] cct=%.0f lv=%u converged=%s\n",
+                       wb_info.gain.rgain, wb_info.gain.grgain,
+                       wb_info.gain.gbgain, wb_info.gain.bgain,
+                       wb_info.cctGloabl.CCT, wb_info.LVValue,
+                       wb_info.awbConverged ? "yes" : "no");
+            }
         }
         frame_num++;
     }
