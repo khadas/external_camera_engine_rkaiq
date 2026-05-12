@@ -2,8 +2,9 @@
 
 ## 1. 文件位置
 
-- 源码: `external/camera_engine_rkaiq/rkisp_demo/demo/manual_camera.c`
-- 文档: `external/camera_engine_rkaiq/rkisp_demo/demo/README_manual_camera.md`
+- 源码地址：https://github.com/khadas/external_camera_engine_rkaiq/tree/khadas-edges-6.1.y-v1.1.1_20240920_mamual_camera
+- 源码: `camera_engine_rkaiq/rkisp_demo/demo/manual_camera.c`
+- 文档: `camera_engine_rkaiq/rkisp_demo/demo/README_manual_camera.md`
 
 ## 2. 功能概述
 
@@ -37,17 +38,12 @@
 - `MANUAL_CAMERA_MODE_RKAIQ_ONLY`
   只保留 RKAIQ 控制，不做 V4L2 采集和 DRM 显示
 
-当前源码默认值是：
+当前默认值是MANUAL_CAMERA_MODE_RKAIQ_ONLY，如果需要修改模式可以在上一级的CMakeLists.txt中修改。
 
-```c
-#define MANUAL_CAMERA_MODE 1
-```
-
-也就是默认编译为 `MANUAL_CAMERA_MODE_CAPTURE_DISPLAY`。
 
 ## 4. 编译方法
 
-在 `buildroot` 目录执行：
+此代码在RK SDK中的external目录下，编译时可以在SDK中的 `buildroot` 目录执行：
 
 ```bash
 make camera-engine-rkaiq-dirclean
@@ -55,7 +51,6 @@ make camera-engine-rkaiq
 ```
 
 说明：
-
 - `camera-engine-rkaiq-dirclean` 用于清理旧的编译产物
 - `camera-engine-rkaiq` 会重新编译 `rkisp_demo` 及其相关示例
 
@@ -131,7 +126,14 @@ killall rkaiq_3A_server
 ./manual_camera -d /dev/video0 --rkaiq
 ```
 
-此模式不做本地取流和 DRM 预览，只提供键盘控制；代码提示使用 `gst-launch-1.0` 或其他应用做预览。
+此模式不做本地取流和 DRM 预览，只提供键盘控制，此模式下's'按键抓拍功能不可用；
+
+可以使用 `gst-launch-1.0` 或其他应用做预览。如：
+```
+gst-launch-1.0 -v v4l2src device=/dev/videoX io-mode=dmabuf \
+! video/x-raw, format=NV12, width=3840, height=2160 \
+! fpsdisplaysink video-sink=autovideosink sync=false text-overlay=false
+```
 
 ## 8. 程序初始化流程
 
@@ -371,6 +373,7 @@ snapshot failed: ...
 - `/tmp` 不可写
 - 文件创建或写入失败
 - 按下 `s` 后太快退出，还没等到下一帧出队
+- 程序运行于MANUAL_CAMERA_MODE_RKAIQ_ONLY模式
 
 ## 12. 当前实现限制
 
@@ -461,6 +464,7 @@ killall rkaiq_3A_server
 - 当前格式是否为 `NV12` 或 `YUYV`
 - `/tmp` 是否可写
 - 终端是否出现 `snapshot failed: ...`
+- 程序运行于MANUAL_CAMERA_MODE_RKAIQ_ONLY模式
 
 ### 13.6 `YUYV` 可以抓拍但显示不正常
 
