@@ -35,7 +35,21 @@
 #include <termios.h>
 #include <linux/videodev2.h>
 
+#ifndef MANUAL_CAMERA_MODE
+#define MANUAL_CAMERA_MODE 1
+#endif
+
+#define MANUAL_CAMERA_MODE_RKAIQ_ONLY       0
+#define MANUAL_CAMERA_MODE_CAPTURE_DISPLAY  1
+
+#if MANUAL_CAMERA_MODE != MANUAL_CAMERA_MODE_RKAIQ_ONLY && \
+    MANUAL_CAMERA_MODE != MANUAL_CAMERA_MODE_CAPTURE_DISPLAY
+#error "Unsupported MANUAL_CAMERA_MODE"
+#endif
+
+#if MANUAL_CAMERA_MODE == MANUAL_CAMERA_MODE_CAPTURE_DISPLAY
 #include "drmDsp.h"
+#endif
 #include "uAPI2/rk_aiq_user_api2_ae.h"
 #include "uAPI2/rk_aiq_user_api2_awb.h"
 #include "uAPI2/rk_aiq_user_api2_imgproc.h"
@@ -144,6 +158,21 @@ static int query_ae_info(
 static int query_awb_info(rk_aiq_wb_querry_info_t *wb_info);
 static int update_focus_state_from_aiq(void);
 static int update_sharpness_state_from_aiq(void);
+static void step_shutter(int delta);
+static void step_iso(int delta);
+static void step_ev(int delta);
+static void cycle_anti_flicker(void);
+static void step_sharpness(int delta);
+static void toggle_ae_lock(void);
+static void toggle_ae(void);
+static void toggle_awb(void);
+static void step_awb_preset(int delta);
+static void toggle_awb_lock(void);
+static void toggle_focus_mode(void);
+static void step_focus_position(int delta);
+static void oneshot_focus(void);
+static void print_controls_help(void);
+static void print_control_status(void);
 
 struct buffer {
     void  *start;
@@ -173,6 +202,85 @@ static void signal_handler(int signo)
 {
     (void)signo;
     g_running = 0;
+}
+
+static void handle_keyboard_input(char ch)
+{
+    switch (ch) {
+    case 'e': case 'E':
+        toggle_ae();
+        break;
+    case '[':
+        step_shutter(-1);
+        break;
+    case ']':
+        step_shutter(1);
+        break;
+    case '-': case '_':
+        step_iso(-1);
+        break;
+    case '=': case '+':
+        step_iso(1);
+        break;
+    case 'j': case 'J':
+        step_ev(-1);
+        break;
+    case 'k': case 'K':
+        step_ev(1);
+        break;
+    case 'f': case 'F':
+        cycle_anti_flicker();
+        break;
+    case 'r': case 'R':
+        step_sharpness(-1);
+        break;
+    case 'y': case 'Y':
+        step_sharpness(1);
+        break;
+    case 'l': case 'L':
+        toggle_ae_lock();
+        break;
+    case 'w': case 'W':
+        toggle_awb();
+        break;
+    case ',':
+        step_awb_preset(-1);
+        break;
+    case '.':
+        step_awb_preset(1);
+        break;
+    case 'o': case 'O':
+        toggle_awb_lock();
+        break;
+    case 'x': case 'X':
+        toggle_focus_mode();
+        break;
+    case 'n': case 'N':
+        step_focus_position(-1);
+        break;
+    case 'm': case 'M':
+        step_focus_position(1);
+        break;
+    case 't': case 'T':
+        oneshot_focus();
+        break;
+    case 's': case 'S':
+        g_snapshot_requested = 1;
+        printf("Snapshot requested.\n");
+        break;
+    case 'p': case 'P':
+        print_control_status();
+        break;
+    case 'h': case 'H':
+        print_controls_help();
+        break;
+    case 'q': case 'Q':
+        printf("Quit requested.\n");
+        g_running = 0;
+        break;
+    default:
+        break;
+    }
 }
 
 static inline uint8_t clip_u8(int value)
@@ -1780,6 +1888,95 @@ static void print_controls_help(void)
     printf("===========================\n");
 }
 
+static int prepare_stdin(int *saved_flags, struct termios *saved_termios,
+                         int *termios_ok)
+{
+    struct termios raw_termios;
+
+    *saved_flags = fcntl(STDIN_FILENO, F_GETFL, 0);
+    if (*saved_flags < 0)
+        return -1;
+    if (fcntl(STDIN_FILENO, F_SETFL, *saved_flags | O_NONBLOCK) < 0)
+        return -1;
+
+    *termios_ok = 0;
+    if (tcgetattr(STDIN_FILENO, saved_termios) == 0) {
+        raw_termios = *saved_termios;
+        raw_termios.c_lflag &= ~(ICANON | ECHO);
+        raw_termios.c_cc[VMIN] = 0;
+        raw_termios.c_cc[VTIME] = 0;
+        if (tcsetattr(STDIN_FILENO, TCSANOW, &raw_termios) == 0)
+            *termios_ok = 1;
+    }
+
+    return 0;
+}
+
+static void restore_stdin(int saved_flags, const struct termios *saved_termios,
+                          int termios_ok)
+{
+    if (termios_ok)
+        tcsetattr(STDIN_FILENO, TCSANOW, saved_termios);
+    if (saved_flags >= 0)
+        fcntl(STDIN_FILENO, F_SETFL, saved_flags);
+}
+
+static void control_loop_only(void)
+{
+    struct termios old_termios;
+    int fd_flags = -1;
+    int termios_ok = 0;
+
+    if (prepare_stdin(&fd_flags, &old_termios, &termios_ok) < 0) {
+        fprintf(stderr, "Failed to prepare stdin: %s\n", strerror(errno));
+        return;
+    }
+
+    printf("Entering RKAIQ control loop (Ctrl+C or 'q' to quit)...\n");
+    printf("Use gst-launch-1.0 or another app to preview the camera stream.\n");
+    print_controls_help();
+    print_control_status();
+
+    while (g_running) {
+        fd_set fds;
+        struct timeval tv;
+
+        FD_ZERO(&fds);
+        FD_SET(STDIN_FILENO, &fds);
+
+        tv.tv_sec = 1;
+        tv.tv_usec = 0;
+
+        if (select(STDIN_FILENO + 1, &fds, NULL, NULL, &tv) < 0) {
+            if (errno == EINTR)
+                continue;
+            fprintf(stderr, "select error: %s\n", strerror(errno));
+            break;
+        }
+
+        if (!FD_ISSET(STDIN_FILENO, &fds))
+            continue;
+
+        while (g_running) {
+            char ch;
+            int n = read(STDIN_FILENO, &ch, 1);
+            if (n == 1) {
+                handle_keyboard_input(ch);
+                continue;
+            }
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+                break;
+            if (n < 0 && errno == EINTR)
+                continue;
+            break;
+        }
+    }
+
+    restore_stdin(fd_flags, &old_termios, termios_ok);
+    printf("Control loop ended.\n");
+}
+
+#if MANUAL_CAMERA_MODE == MANUAL_CAMERA_MODE_CAPTURE_DISPLAY
 static void mainloop(const char *dev_name, int width, int height,
                     int pixelformat, int frame_count,
                     enum v4l2_buf_type buf_type)
@@ -1789,21 +1986,14 @@ static void mainloop(const char *dev_name, int width, int height,
     int disp_width  = (width  > 1920) ? 1920 : width;
     int disp_height = (height > 1080) ? 1080 : height;
     struct termios old_termios;
-    struct termios raw_termios;
     int termios_ok = 0;
+    int fd_flags = -1;
 
     (void)dev_name;
 
-    /* Make stdin non-blocking for interactive key input */
-    int fd_flags = fcntl(STDIN_FILENO, F_GETFL, 0);
-    fcntl(STDIN_FILENO, F_SETFL, fd_flags | O_NONBLOCK);
-    if (tcgetattr(STDIN_FILENO, &old_termios) == 0) {
-        raw_termios = old_termios;
-        raw_termios.c_lflag &= ~(ICANON | ECHO);
-        raw_termios.c_cc[VMIN] = 0;
-        raw_termios.c_cc[VTIME] = 0;
-        if (tcsetattr(STDIN_FILENO, TCSANOW, &raw_termios) == 0)
-            termios_ok = 1;
+    if (prepare_stdin(&fd_flags, &old_termios, &termios_ok) < 0) {
+        fprintf(stderr, "Failed to prepare stdin: %s\n", strerror(errno));
+        return;
     }
 
     printf("Entering capture loop (Ctrl+C or 'q' to quit)...\n");
@@ -1836,83 +2026,8 @@ static void mainloop(const char *dev_name, int width, int height,
         if (FD_ISSET(STDIN_FILENO, &fds)) {
             char ch;
             int n = read(STDIN_FILENO, &ch, 1);
-            if (n == 1) {
-                switch (ch) {
-                case 'e': case 'E':
-                    toggle_ae();
-                    break;
-                case '[':
-                    step_shutter(-1);
-                    break;
-                case ']':
-                    step_shutter(1);
-                    break;
-                case '-': case '_':
-                    step_iso(-1);
-                    break;
-                case '=': case '+':
-                    step_iso(1);
-                    break;
-                case 'j': case 'J':
-                    step_ev(-1);
-                    break;
-                case 'k': case 'K':
-                    step_ev(1);
-                    break;
-                case 'f': case 'F':
-                    cycle_anti_flicker();
-                    break;
-                case 'r': case 'R':
-                    step_sharpness(-1);
-                    break;
-                case 'y': case 'Y':
-                    step_sharpness(1);
-                    break;
-                case 'l': case 'L':
-                    toggle_ae_lock();
-                    break;
-                case 'w': case 'W':
-                    toggle_awb();
-                    break;
-                case ',':
-                    step_awb_preset(-1);
-                    break;
-                case '.':
-                    step_awb_preset(1);
-                    break;
-                case 'o': case 'O':
-                    toggle_awb_lock();
-                    break;
-                case 'x': case 'X':
-                    toggle_focus_mode();
-                    break;
-                case 'n': case 'N':
-                    step_focus_position(-1);
-                    break;
-                case 'm': case 'M':
-                    step_focus_position(1);
-                    break;
-                case 't': case 'T':
-                    oneshot_focus();
-                    break;
-                case 's': case 'S':
-                    g_snapshot_requested = 1;
-                    printf("Snapshot requested.\n");
-                    break;
-                case 'p': case 'P':
-                    print_control_status();
-                    break;
-                case 'h': case 'H':
-                    print_controls_help();
-                    break;
-                case 'q': case 'Q':
-                    printf("Quit requested.\n");
-                    g_running = 0;
-                    break;
-                default:
-                    break;
-                }
-            }
+            if (n == 1)
+                handle_keyboard_input(ch);
         }
 
         /* Handle camera frame */
@@ -1959,11 +2074,10 @@ static void mainloop(const char *dev_name, int width, int height,
     }
 
     /* Restore stdin flags */
-    if (termios_ok)
-        tcsetattr(STDIN_FILENO, TCSANOW, &old_termios);
-    fcntl(STDIN_FILENO, F_SETFL, fd_flags);
+    restore_stdin(fd_flags, &old_termios, termios_ok);
     printf("Capture loop ended.\n");
 }
+#endif
 
 static void usage(const char *prog)
 {
@@ -1977,6 +2091,14 @@ static void usage(const char *prog)
            "  --rkaiq                        Enable AWB/AE control via rkaiq\n"
            "                                 REQUIRES: killall rkaiq_3A_server first!\n"
            "  --help                         Show this help\n"
+#if MANUAL_CAMERA_MODE == MANUAL_CAMERA_MODE_RKAIQ_ONLY
+           "\nBuild mode:\n"
+           "  RKAIQ-only control mode (no V4L2 capture, no DRM display)\n"
+           "  Use gst-launch-1.0 or another app to preview the camera stream.\n"
+#else
+           "\nBuild mode:\n"
+           "  Capture + DRM preview + RKAIQ control mode\n"
+#endif
            "\nIMPORTANT: When using --rkaiq, you MUST kill the 3A daemon first:\n"
            "  killall rkaiq_3A_server\n"
            "  ./manual_camera -d /dev/videoXX --rkaiq\n"
@@ -2044,6 +2166,11 @@ int main(int argc, char **argv)
     printf("manual_camera: device=%s %dx%d fmt=%.4s count=%d rkaiq=%s\n",
            dev_name, width, height, (char *)&pixelformat,
            frame_count, enable_rkaiq ? "enabled" : "disabled");
+#if MANUAL_CAMERA_MODE == MANUAL_CAMERA_MODE_RKAIQ_ONLY
+    printf("manual_camera build mode: RKAIQ-only control\n");
+#else
+    printf("manual_camera build mode: capture + DRM display + RKAIQ control\n");
+#endif
 
     /* Install signal handlers */
     signal(SIGINT,  signal_handler);
@@ -2063,6 +2190,7 @@ int main(int argc, char **argv)
         printf("[3A] NOTE: when using --rkaiq, first run: killall rkaiq_3A_server\n");
     }
 
+#if MANUAL_CAMERA_MODE == MANUAL_CAMERA_MODE_CAPTURE_DISPLAY
     /* Open V4L2 device (after rkaiq init, matching rkisp_demo.c order) */
     if (open_device(dev_name) < 0)
         goto cleanup;
@@ -2070,21 +2198,20 @@ int main(int argc, char **argv)
     /* Set format */
     buf_type = init_format(width, height, pixelformat);
     if (buf_type < 0)
-        goto cleanup;
+        goto cleanup_v4l2_close;
 
     /* Init DMA buffers */
     if (init_mmap(buf_type) < 0)
-        goto cleanup;
+        goto cleanup_v4l2_close;
 
     /* Init DRM display */
-    if (initDrmDsp(crtc_num) < 0) {
+    if (initDrmDsp(crtc_num) < 0)
         fprintf(stderr, "DRM init failed, continuing without display\n");
-    }
 
     /* Start streaming - this fires STREAM_START V4L2 event,
      * which the rkaiq engine (started in init_rkaiq) is listening for */
     if (start_capturing(buf_type) < 0)
-        goto cleanup;
+        goto cleanup_capture;
 
     /* Capture & display loop */
     mainloop(dev_name, width, height, pixelformat, frame_count, buf_type);
@@ -2092,10 +2219,18 @@ int main(int argc, char **argv)
     /* Stop streaming */
     stop_capturing(buf_type);
 
-    /* Cleanup */
+cleanup_capture:
     uninit_device();
     deInitDrmDsp();
+cleanup_v4l2_close:
     close_device();
+#else
+    if (!enable_rkaiq) {
+        fprintf(stderr, "RKAIQ-only mode requires --rkaiq\n");
+        goto cleanup;
+    }
+    control_loop_only();
+#endif
 
 cleanup:
     deinit_rkaiq();
