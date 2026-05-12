@@ -213,9 +213,16 @@ else()
     target_link_libraries(rkisp_demo ${RK_AIQ_LIB} ${IIO_LIBS} ${SMARTIR_LIB} ${LOCAL_DRM_LIB} ${ISPFEC_LIB})
 endif()
 
-# manual_camera: simplified V4L2 capture + HDMI preview
-# manual_camera uses simple memcpy for frame copy, so RGA is disabled for it.
-if (libdrm_FOUND OR LOCAL_DRM_LIB_FOUND)
+option(MANUAL_CAMERA_RKAIQ_ONLY "Build manual_camera as RKAIQ-only controller without V4L2 capture/DRM preview" ON)
+
+# manual_camera supports two build modes:
+#   OFF: V4L2 capture + DRM preview + RKAIQ control
+#   ON : RKAIQ-only control, intended to work alongside gst-launch-1.0 preview
+if (MANUAL_CAMERA_RKAIQ_ONLY)
+    add_executable(manual_camera demo/manual_camera.c)
+    target_compile_definitions(manual_camera PRIVATE MANUAL_CAMERA_MODE=0)
+    target_link_libraries(manual_camera ${RK_AIQ_LIB} pthread m)
+elseif (libdrm_FOUND OR LOCAL_DRM_LIB_FOUND)
     set(MANUAL_CAMERA_DRM_SRCS
         demo/drmDsp.c
         demo/rkdrm_display.c
@@ -224,6 +231,7 @@ if (libdrm_FOUND OR LOCAL_DRM_LIB_FOUND)
         demo/drmDsp/modeset.c
     )
     add_executable(manual_camera demo/manual_camera.c ${MANUAL_CAMERA_DRM_SRCS})
+    target_compile_definitions(manual_camera PRIVATE MANUAL_CAMERA_MODE=1)
     # Force ISPDEMO_ENABLE_RGA=0 for manual_camera (uses memcpy instead of RGA)
     target_compile_options(manual_camera PRIVATE $<$<BOOL:${librga_FOUND}>:-DISPDEMO_ENABLE_RGA=0>)
     if (libdrm_FOUND)
